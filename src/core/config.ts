@@ -45,6 +45,37 @@ export const DEFAULT_ENHANCE_OPTIONS: EnhanceOptions = {
   lra: 7
 };
 
+export const AUDIO_ENHANCE_PRESETS: Record<string, EnhanceOptions> = {
+  podcast: {
+    denoise: true,
+    denoiseStrength: 14,
+    highpassHz: 85,
+    compress: true,
+    targetLufs: -16,
+    truePeakDb: -1,
+    lra: 7
+  },
+  youtube: DEFAULT_ENHANCE_OPTIONS,
+  broadcast: {
+    denoise: true,
+    denoiseStrength: 10,
+    highpassHz: 90,
+    compress: true,
+    targetLufs: -23,
+    truePeakDb: -2,
+    lra: 7
+  },
+  clean_voice: {
+    denoise: true,
+    denoiseStrength: 18,
+    highpassHz: 100,
+    compress: false,
+    targetLufs: -16,
+    truePeakDb: -1,
+    lra: 9
+  }
+};
+
 export const DEFAULT_GLOSSARY = [
   "Revox",
   "EditCode",
@@ -122,11 +153,13 @@ export function loadConfig(overrides: Partial<RevoxConfig> = {}): RevoxConfig {
     ? process.env.REVOX_ALLOWED_ROOTS.split(path.delimiter).map((item) => item.trim()).filter(Boolean)
     : [];
   const allowedRoots = Array.from(new Set([cwd, storeRoot, modelsRoot, os.tmpdir(), ...envRoots, ...(overrides.allowedRoots ?? [])]));
+  const allowAllEnv = process.env.REVOX_ALLOW_ALL === "1" || process.env.REVOX_ALLOW_ALL === "true";
 
   return {
     storeRoot: path.resolve(storeRoot),
     modelsRoot: path.resolve(modelsRoot),
     allowedRoots: allowedRoots.map((item) => path.resolve(item)),
+    allowAllPaths: overrides.allowAllPaths ?? allowAllEnv,
     ffmpegPath: overrides.ffmpegPath ?? process.env.REVOX_FFMPEG_PATH ?? "ffmpeg",
     ffprobePath: overrides.ffprobePath ?? process.env.REVOX_FFPROBE_PATH ?? "ffprobe",
     whisperCliPath: overrides.whisperCliPath ?? process.env.REVOX_WHISPER_CLI,

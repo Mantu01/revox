@@ -26,6 +26,12 @@ async function main(): Promise<void> {
 
   const parsed = parseFlags(args.slice(1));
 
+  if (command === "capabilities") {
+    const service = new RevoxService();
+    process.stdout.write(`${JSON.stringify(await service.getCapabilities(), null, 2)}\n`);
+    return;
+  }
+
   if (command === "inspect") {
     const file = parsed.positionals[0];
     if (!file) {
@@ -42,6 +48,115 @@ async function main(): Promise<void> {
     const model = parsed.flags.model ?? (kind === "ggml" ? "small" : service.config.defaultModel);
     const res = await downloadModelAsset(model, service.config.modelsRoot, kind);
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return;
+  }
+
+  if (command === "convert") {
+    const file = parsed.positionals[0];
+    const format = parsed.flags.to ?? parsed.flags.format;
+    if (!file || (!format && !parsed.flags.out)) {
+      throw new Error("Usage: revox convert <mediaFile> --to <ext> [--out file] [--quality draft|standard|high|lossless] [--resolution 1080p]");
+    }
+    const resolved = path.resolve(file);
+    const outPath = parsed.flags.out ? path.resolve(parsed.flags.out) : undefined;
+    const outDir = outPath ? path.dirname(outPath) : path.dirname(resolved);
+    const service = new RevoxService({ allowedRoots: [path.dirname(resolved), outDir] });
+    const targetFmt = format ?? path.extname(outPath!).slice(1);
+    const job = service.convertMediaJob({
+      inputPath: resolved,
+      format: targetFmt,
+      extractAudio: Boolean(parsed.flags["extract-audio"]),
+      streamCopy: Boolean(parsed.flags.copy),
+      quality: (parsed.flags.quality as QualityTier | undefined) ?? "standard",
+      overrides: {
+        resolution: parsed.flags.resolution,
+        fps: parsed.flags.fps ? Number.parseFloat(parsed.flags.fps) : undefined,
+        videoCodec: parsed.flags.vcodec as never,
+        audioCodec: parsed.flags.acodec as never
+      },
+      outputDir: outDir,
+      baseName: outPath ? path.parse(outPath).name : undefined
+    });
+    const done = await service.jobs.waitFor(job.id);
+    process.stdout.write(`${JSON.stringify(done.result ?? done, null, 2)}\n`);
+    return;
+  }
+
+  if (command === "edit-video") {
+    const file = parsed.positionals[0];
+    if (!file) {
+      throw new Error("Usage: revox edit-video <videoFile> [--aspect 9:16|16:9|1:1] [--speed 1.25] [--rotate 90] [--burn sub.srt] [--out file]");
+    }
+    const resolved = path.resolve(file);
+    const outPath = parsed.flags.out ? path.resolve(parsed.flags.out) : undefined;
+    const outDir = outPath ? path.dirname(outPath) : path.dirname(resolved);
+    const roots = [path.dirname(resolved), outDir];
+    if (parsed.flags.burn) {
+      roots.push(path.dirname(path.resolve(parsed.flags.burn)));
+    }
+    const service = new RevoxService({ allowedRoots: roots });
+    const job = service.editVideoJob({
+      inputPath: resolved,
+      format: outPath ? path.extname(outPath).slice(1) : parsed.flags.to,
+      aspectRatio: parsed.flags.aspect as never,
+      resolution: parsed.flags.resolution,
+      rotateDeg: parsed.flags.rotate ? (Number.parseInt(parsed.flags.rotate, 10) as 0 | 90 | 180 | 270) : undefined,
+      speed: parsed.flags.speed ? Number.parseFloat(parsed.flags.speed) : undefined,
+      burnSubtitlesPath: parsed.flags.burn ? path.resolve(parsed.flags.burn) : undefined,
+      muteAudio: Boolean(parsed.flags.mute),
+      quality: (parsed.flags.quality as QualityTier | undefined) ?? "standard",
+      outputDir: outDir,
+      baseName: outPath ? path.parse(outPath).name : undefined
+    });
+    const done = await service.jobs.waitFor(job.id);
+    process.stdout.write(`${JSON.stringify(done.result ?? done, null, 2)}\n`);
+    return;
+  }
+
+  if (command === "edit-audio") {
+    const file = parsed.positionals[0];
+    if (!file) {
+      throw new Error("Usage: revox edit-audio <mediaFile> [--to wav|mp3|flac|m4a|opus] [--preset podcast|youtube|broadcast] [--gain 3] [--speed 1.1] [--pitch 2]");
+    }
+    const resolved = path.resolve(file);
+    const outPath = parsed.flags.out ? path.resolve(parsed.flags.out) : undefined;
+    const outDir = outPath ? path.dirname(outPath) : path.dirname(resolved);
+    const service = new RevoxService({ allowedRoots: [path.dirname(resolved), outDir] });
+    const job = service.editAudioJob({
+      inputPath: resolved,
+      format: outPath ? path.extname(outPath).slice(1) : parsed.flags.to,
+      gainDb: parsed.flags.gain ? Number.parseFloat(parsed.flags.gain) : undefined,
+      speed: parsed.flags.speed ? Number.parseFloat(parsed.flags.speed) : undefined,
+      pitchSemitones: parsed.flags.pitch ? Number.parseFloat(parsed.flags.pitch) : undefined,
+      preset: parsed.flags.preset as never,
+      quality: (parsed.flags.quality as QualityTier | undefined) ?? "high",
+      outputDir: outDir,
+      baseName: outPath ? path.parse(outPath).name : undefined
+    });
+    const done = await service.jobs.waitFor(job.id);
+    process.stdout.write(`${JSON.stringify(done.result ?? done, null, 2)}\n`);
+    return;
+  }
+
+  if (command === "thumb") {
+    const file = parsed.positionals[0];
+    if (!file) {
+      throw new Error("Usage: revox thumb <videoFile> [--time 2.5] [--format png|jpg|webp] [--out thumb.png]");
+    }
+    const resolved = path.resolve(file);
+    const outPath = parsed.flags.out ? path.resolve(parsed.flags.out) : undefined;
+    const outDir = outPath ? path.dirname(outPath) : path.dirname(resolved);
+    const service = new RevoxService({ allowedRoots: [path.dirname(resolved), outDir] });
+    const job = service.extractThumbnailJob({
+      inputPath: resolved,
+      timeSec: parsed.flags.time ? Number.parseFloat(parsed.flags.time) : undefined,
+      width: parsed.flags.width ? Number.parseInt(parsed.flags.width, 10) : undefined,
+      format: (outPath ? path.extname(outPath).slice(1) : parsed.flags.format) as "png" | "jpg" | "webp" | undefined,
+      outputDir: outDir,
+      baseName: outPath ? path.parse(outPath).name : undefined
+    });
+    const done = await service.jobs.waitFor(job.id);
+    process.stdout.write(`${JSON.stringify(done.result ?? done, null, 2)}\n`);
     return;
   }
 
@@ -71,7 +186,7 @@ async function main(): Promise<void> {
   if (command === "process") {
     const file = parsed.positionals[0];
     if (!file) {
-      throw new Error("Usage: revox process <mediaFile> [--out file.mp4] [--srt] [--vtt] [--cut-silence] [--cut-repeats] [--enhance] [--smart]");
+      throw new Error("Usage: revox process <mediaFile> [--out file.mp4] [--srt] [--vtt] [--burn] [--cut-silence] [--cut-repeats] [--enhance] [--smart]");
     }
     const resolved = path.resolve(file);
     const outPath = parsed.flags.out ? path.resolve(parsed.flags.out) : undefined;
@@ -91,7 +206,7 @@ async function main(): Promise<void> {
     }
     formats.push("report");
 
-    if (parsed.flags.srt || parsed.flags.vtt || parsed.flags["cut-repeats"]) {
+    if (parsed.flags.srt || parsed.flags.vtt || parsed.flags.burn || parsed.flags["cut-repeats"]) {
       const analyzeJob = service.analyze(created.projectId, {
         language: parsed.flags.language ?? "auto",
         model: parsed.flags.model,
@@ -132,17 +247,19 @@ async function main(): Promise<void> {
       }
     }
 
-    if (parsed.flags.enhance) {
-      const enhJob = service.enhanceAudioJob(created.projectId);
-      await service.jobs.waitFor(enhJob.id);
-    }
-
     const expJob = service.exportProject(created.projectId, {
       formats,
       quality: (parsed.flags.quality as QualityTier | undefined) ?? "standard",
       renderMode: parsed.flags.smart ? "smart" : "reencode",
       script: (parsed.flags.script as "mixed" | "roman" | undefined) ?? "mixed",
       enhance: Boolean(parsed.flags.enhance),
+      burnSubtitles: Boolean(parsed.flags.burn),
+      overrides: parsed.flags.resolution || parsed.flags.fps
+        ? {
+            resolution: parsed.flags.resolution,
+            fps: parsed.flags.fps ? Number.parseFloat(parsed.flags.fps) : undefined
+          }
+        : undefined,
       outputDir: outDir,
       baseName: outPath ? path.parse(outPath).name : `${created.mediaFacts.fileName.replace(/\.[^.]+$/, "")}-processed`
     });
@@ -249,12 +366,17 @@ function parseFlags(args: string[]): { flags: Record<string, string>; positional
 function printHelp(): void {
   process.stdout.write(
     [
-      "revox - Non-destructive local Hinglish media & SRT toolkit",
+      "revox - Industry-grade local audio, video, subtitle & MCP studio",
       "",
       "Commands:",
-      "  revox srt <mediaFile> [--out file.srt] [--script mixed|roman] [--cut-silence]",
-      "  revox process <mediaFile> [--out file.mp4] [--srt] [--vtt] [--cut-silence] [--cut-repeats] [--enhance] [--smart]",
+      "  revox capabilities",
       "  revox inspect <mediaFile>",
+      "  revox convert <mediaFile> --to <ext> [--out file] [--quality draft|standard|high|lossless] [--resolution 1080p]",
+      "  revox edit-video <videoFile> [--aspect 9:16|16:9|1:1] [--speed 1.25] [--rotate 90] [--burn sub.srt]",
+      "  revox edit-audio <mediaFile> [--to wav|mp3|flac|m4a|opus] [--preset podcast|youtube|broadcast] [--gain 3]",
+      "  revox thumb <videoFile> [--time 2.5] [--format png|jpg|webp]",
+      "  revox srt <mediaFile> [--out file.srt] [--script mixed|roman] [--cut-silence]",
+      "  revox process <mediaFile> [--out file.mp4] [--srt] [--vtt] [--burn] [--cut-silence] [--cut-repeats] [--enhance]",
       "  revox sync <primaryMedia> <externalAudio> [--mode replace|mix|append]",
       "  revox join <clip1> <clip2> ... [--out joined.mp4]",
       "  revox review <projectId> [--port 4870]",

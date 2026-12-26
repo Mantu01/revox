@@ -6,12 +6,19 @@ import type {
   MediaFacts,
   OutputSegment,
   QualityTier,
+  RenderOverrides,
   RevoxConfig,
   TimeRange
 } from "../types/index.js";
 import { runBinary } from "../core/process.js";
 import { RevoxError, assertNotSourcePath } from "../core/safety.js";
-import { audioCodecArgs, isAudioOnlyExtension, videoCodecArgs } from "./encoder.js";
+import {
+  audioCodecArgs,
+  containerMuxArgs,
+  isAudioOnlyExtension,
+  parseResolutionPreset,
+  videoCodecArgs
+} from "./encoder.js";
 import { probeMedia } from "./probe.js";
 
 export interface CutRenderOptions {
@@ -30,6 +37,8 @@ export interface CutRenderOptions {
   fadeSec?: number;
   encoder?: string;
   enhance?: EnhanceOptions;
+  overrides?: RenderOverrides;
+  burnSubtitlesPath?: string;
   workDir: string;
   config: RevoxConfig;
   signal?: AbortSignal;
@@ -91,7 +100,7 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     options.hasVideo &&
     options.outputType !== "audio" &&
     !isAudioOnlyExtension(ext);
-  const wantsAudio = options.hasAudio && options.outputType !== "video";
+  const wantsAudio = options.hasAudio && options.outputType !== "video" && ext !== ".gif";
 
   if (!wantsVideo && !wantsAudio) {
     throw new RevoxError(
@@ -101,10 +110,14 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     );
   }
 
+  const targetFps = options.overrides?.fps ?? options.fps;
+  const targetSr = options.overrides?.sampleRate ?? options.sampleRate;
+  const targetCh = options.overrides?.channels ?? options.channels;
+
   const segments = snapRangesToGrid(
     options.keptRanges,
-    options.fps,
-    options.sampleRate,
+    targetFps,
+    targetSr,
     wantsVideo,
     Math.max(...options.keptRanges.map((r) => r.end), 0) + 1
   );
@@ -161,19 +174,51 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     .join("");
   const mapArgs: string[] = [];
 
-  if (wantsVideo && wantsAudio) {
-    filterLines.push(`${concatInputs}concat=n=${segments.length}:v=1:a=1[outv][raw_a]`);
-    mapArgs.push("-map", "[outv]", "-map", wantsAudio && options.enhance ? "[outa]" : "[raw_a]");
-  } else if (wantsVideo) {
-    filterLines.push(`${concatInputs}concat=n=${segments.length}:v=1:a=0[outv]`);
-    mapArgs.push("-map", "[outv]");
+  const videoPostFilters: string[] = [];
+  const res = parseResolutionPreset(options.overrides?.resolution);
+  if (res) {
+    videoPostFilters.push(
+      `scale=${res.width}:${res.height}:force_original_aspect_ratio=decrease`,
+      `pad=${res.width}:${res.height}:(ow-iw)/2:(oh-ih)/2`
+    );
   } else {
-    filterLines.push(`${concatInputs}concat=n=${segments.length}:v=0:a=1[raw_a]`);
-    mapArgs.push("-map", options.enhance ? "[outa]" : "[raw_a]");
+    videoPostFilters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+  }
+  if (options.overrides?.fps) {
+    videoPostFilters.push(`fps=${options.overrides.fps}`);
+  }
+  videoPostFilters.push("setsar=1");
+  if (options.burnSubtitlesPath) {
+    videoPostFilters.push(`subtitles='${escapeFilterPath(options.burnSubtitlesPath)}'`);
   }
 
-  if (wantsAudio && options.enhance) {
-    filterLines.push(`[raw_a]${buildEnhanceChain(options.enhance)}[outa]`);
+  if (wantsVideo) {
+    if (wantsAudio) {
+      filterLines.push(`${concatInputs}concat=n=${segments.length}:v=1:a=1[raw_v][raw_a]`);
+    } else {
+      filterLines.push(`${concatInputs}concat=n=${segments.length}:v=1:a=0[raw_v]`);
+    }
+
+    if (ext === ".gif") {
+      const gifFps = Math.min(20, Math.max(8, Math.round(options.overrides?.fps ?? 15)));
+      filterLines.push(
+        `[raw_v]fps=${gifFps},scale='min(720,iw)':-1:flags=lanczos,split[g0][g1];[g0]palettegen[gp];[g1][gp]paletteuse[outv]`
+      );
+    } else {
+      filterLines.push(`[raw_v]${videoPostFilters.join(",")}[outv]`);
+    }
+    mapArgs.push("-map", "[outv]");
+  } else if (wantsAudio) {
+    filterLines.push(`${concatInputs}concat=n=${segments.length}:v=0:a=1[raw_a]`);
+  }
+
+  if (wantsAudio) {
+    if (options.enhance) {
+      filterLines.push(`[raw_a]${buildEnhanceChain(options.enhance)}[outa]`);
+      mapArgs.push("-map", "[outa]");
+    } else {
+      mapArgs.push("-map", "[raw_a]");
+    }
   }
 
   const filterScriptPath = path.join(options.workDir, `filter-${randomUUID().slice(0, 8)}.txt`);
@@ -193,9 +238,9 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     "-/filter_complex",
     filterScriptPath,
     ...mapArgs,
-    ...(wantsVideo ? videoCodecArgs(options.encoder ?? "libx264", quality, ext) : ["-vn"]),
-    ...(wantsAudio ? audioCodecArgs(ext, quality, options.sampleRate, options.channels) : ["-an"]),
-    ...(ext === ".mp4" || ext === ".mov" ? ["-movflags", "+faststart"] : []),
+    ...(wantsVideo ? videoCodecArgs(options.encoder ?? "libx264", quality, ext, options.overrides) : ["-vn"]),
+    ...(wantsAudio ? audioCodecArgs(ext, quality, targetSr, targetCh, options.overrides) : ["-an"]),
+    ...containerMuxArgs(ext),
     options.outputPath
   ];
 
@@ -220,6 +265,7 @@ export async function joinClips(options: {
   targetFps?: number;
   targetSampleRate?: number;
   targetChannels?: number;
+  overrides?: RenderOverrides;
   workDir: string;
   config: RevoxConfig;
   signal?: AbortSignal;
@@ -238,13 +284,14 @@ export async function joinClips(options: {
   const firstAudio = factsList.find((f) => f.hasAudio);
   const ext = path.extname(options.outputPath).toLowerCase() || ".mp4";
   const hasAnyVideo = Boolean(firstVideo) && !isAudioOnlyExtension(ext);
-  const hasAnyAudio = Boolean(firstAudio);
+  const hasAnyAudio = Boolean(firstAudio) && ext !== ".gif";
 
-  const targetWidth = options.targetWidth ?? firstVideo?.width ?? 1280;
-  const targetHeight = options.targetHeight ?? firstVideo?.height ?? 720;
-  const targetFps = options.targetFps ?? Math.round(firstVideo?.fps ?? 30);
-  const targetSr = options.targetSampleRate ?? firstAudio?.sampleRate ?? 48000;
-  const targetCh = options.targetChannels ?? Math.min(2, firstAudio?.channels ?? 2);
+  const res = parseResolutionPreset(options.overrides?.resolution);
+  const targetWidth = res?.width ?? options.targetWidth ?? firstVideo?.width ?? 1280;
+  const targetHeight = res?.height ?? options.targetHeight ?? firstVideo?.height ?? 720;
+  const targetFps = options.overrides?.fps ?? options.targetFps ?? Math.round(firstVideo?.fps ?? 30);
+  const targetSr = options.overrides?.sampleRate ?? options.targetSampleRate ?? firstAudio?.sampleRate ?? 48000;
+  const targetCh = options.overrides?.channels ?? options.targetChannels ?? Math.min(2, firstAudio?.channels ?? 2);
 
   const conversions: JoinClipConversion[] = [];
   const filterLines: string[] = [];
@@ -335,9 +382,9 @@ export async function joinClips(options: {
     "-/filter_complex",
     filterScriptPath,
     ...mapArgs,
-    ...(hasAnyVideo ? videoCodecArgs("libx264", quality, ext) : ["-vn"]),
-    ...(hasAnyAudio ? audioCodecArgs(ext, quality, targetSr, targetCh) : ["-an"]),
-    ...(ext === ".mp4" || ext === ".mov" ? ["-movflags", "+faststart"] : []),
+    ...(hasAnyVideo ? videoCodecArgs("libx264", quality, ext, options.overrides) : ["-vn"]),
+    ...(hasAnyAudio ? audioCodecArgs(ext, quality, targetSr, targetCh, options.overrides) : ["-an"]),
+    ...containerMuxArgs(ext),
     options.outputPath
   );
 
@@ -364,4 +411,8 @@ export function buildEnhanceChain(options: EnhanceOptions): string {
   }
   filters.push(`loudnorm=I=${options.targetLufs}:TP=${options.truePeakDb}:LRA=${options.lra}`);
   return filters.join(",");
+}
+
+export function escapeFilterPath(filePath: string): string {
+  return path.resolve(filePath).replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
 }

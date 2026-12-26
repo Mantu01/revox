@@ -13,9 +13,16 @@ export class RevoxError extends Error {
   }
 }
 
-export async function assertAllowedPath(targetPath: string, allowedRoots: string[]): Promise<string> {
+export async function assertAllowedPath(
+  targetPath: string,
+  allowedRoots: string[],
+  allowAllPaths = false
+): Promise<string> {
   const resolved = path.resolve(targetPath);
   const realTarget = await safeRealpath(resolved);
+  if (allowAllPaths) {
+    return realTarget;
+  }
   for (const root of allowedRoots) {
     const realRoot = await safeRealpath(path.resolve(root));
     if (isInsideRoot(realTarget, realRoot)) {
@@ -25,12 +32,16 @@ export async function assertAllowedPath(targetPath: string, allowedRoots: string
   throw new RevoxError(
     "PATH_OUTSIDE_ALLOWED_ROOTS",
     `Access denied for path outside allowed folders: ${resolved}`,
-    "Pass the parent folder in allowedRoots or add it to REVOX_ALLOWED_ROOTS."
+    "Pass the parent folder in allowedRoots, add it to REVOX_ALLOWED_ROOTS, or set REVOX_ALLOW_ALL=1."
   );
 }
 
-export async function assertReadableMedia(filePath: string, allowedRoots: string[]): Promise<string> {
-  const verified = await assertAllowedPath(filePath, allowedRoots);
+export async function assertReadableMedia(
+  filePath: string,
+  allowedRoots: string[],
+  allowAllPaths = false
+): Promise<string> {
+  const verified = await assertAllowedPath(filePath, allowedRoots, allowAllPaths);
   let stat;
   try {
     stat = await fs.stat(verified);

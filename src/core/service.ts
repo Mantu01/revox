@@ -3,7 +3,6 @@ import path from "node:path";
 import type {
   CandidatesData,
   DecisionAuthor,
-  DecisionEntry,
   DecisionList,
   EditCodeEDL,
   EnhanceOptions,
@@ -14,17 +13,20 @@ import type {
   ProjectRecord,
   QualityTier,
   RenderMode,
+  RenderOverrides,
   RevoxConfig,
   SilenceConfig,
   SpeechRegion,
   TimeRange,
   TranscriptData
 } from "../types/index.js";
-import { enhanceAudio, type LoudnessMetrics } from "../audio/enhance.js";
+import { AUDIO_EXPORT_FORMATS, VIDEO_EXPORT_FORMATS } from "../types/index.js";
+import { enhanceAudio, measureLoudness, type LoudnessMetrics } from "../audio/enhance.js";
 import { analyzeSilence, snapCutsAwayFromWords, type SilenceAnalysisResult } from "../audio/silence.js";
 import { analyzeAudioSync, mergeAudioTracks, type AudioSyncResult } from "../audio/sync.js";
 import { DEFAULT_ENHANCE_OPTIONS, loadConfig, SILENCE_PRESETS } from "./config.js";
 import { JobRunner } from "./jobs.js";
+import { runBinary } from "./process.js";
 import {
   RevoxError,
   allocateUniquePath,
@@ -42,11 +44,26 @@ import { runQualityCheck, type QualityCheckResult } from "../decisions/quality.j
 import { verifyDecisions } from "../decisions/verify.js";
 import { exportEditCodeEDL, importEditCodeEDL } from "../integrations/editcode.js";
 import { joinClips, renderCutSegments, type JoinClipConversion } from "../media/cut-join.js";
-import { isAudioOnlyExtension } from "../media/encoder.js";
+import {
+  detectVideoEncoder,
+  isAudioOnlyExtension,
+  isVideoExtension,
+  normalizeExtension
+} from "../media/encoder.js";
 import { ingestMedia } from "../media/ingest.js";
+import { probeMedia } from "../media/probe.js";
 import { detectScreenActivity, type ScreenSample } from "../media/screen.js";
 import { smartRender } from "../media/smart-render.js";
 import {
+  convertMedia,
+  editAudio,
+  editVideo,
+  extractThumbnail,
+  type AudioEditOptions,
+  type VideoEditOptions
+} from "../media/transform.js";
+import {
+  downloadModelAsset,
   transcribePiecewise,
   type CustomAsrAdapter,
   type TranscribeBackend
@@ -86,10 +103,10 @@ export class RevoxService {
     if (!options.files || options.files.length === 0) {
       throw new RevoxError("NO_FILES_PROVIDED", "At least one media file is required.", "Provide a valid audio or video file path.");
     }
-    const roots = [...this.config.allowedRoots, ...(options.allowedRoots ?? [])];
+    const roots = this.mergedRoots(undefined, options.allowedRoots);
     const verifiedFiles: string[] = [];
     for (const file of options.files) {
-      verifiedFiles.push(await assertReadableMedia(file, roots));
+      verifiedFiles.push(await assertReadableMedia(file, roots, this.config.allowAllPaths));
     }
 
     const primaryFile = verifiedFiles[0]!;
@@ -101,6 +118,9 @@ export class RevoxService {
       generateProxy: options.generateProxy
     });
 
+    const projectRoots = Array.from(
+      new Set([...(options.allowedRoots ?? []).map((r) => path.resolve(r)), ...verifiedFiles.map((f) => path.dirname(f))])
+    );
     const now = new Date().toISOString();
     const project: ProjectRecord = {
       id: projectId,
@@ -111,14 +131,14 @@ export class RevoxService {
       source: ingested.facts,
       working: ingested.working,
       decisionVersion: 0,
-      hardwareEncoder: ingested.hardwareEncoder
+      hardwareEncoder: ingested.hardwareEncoder,
+      allowedRoots: projectRoots
     };
     await this.store.saveProject(project);
     await this.store.saveDecisions(projectId, { version: 0, updatedAt: now, entries: [] });
 
     const extraFiles: MediaFacts[] = [];
     for (const extra of verifiedFiles.slice(1)) {
-      const { probeMedia } = await import("../media/probe.js");
       extraFiles.push(await probeMedia(extra, this.config.ffprobePath));
     }
 
@@ -128,6 +148,76 @@ export class RevoxService {
       mediaFacts: ingested.facts,
       extraFiles
     };
+  }
+
+  async listProjects(): Promise<Array<{ id: string; name: string; fileName: string; durationSec: number; decisionVersion: number; createdAt: string }>> {
+    const items = await this.store.listProjects();
+    return items.map((p) => ({
+      id: p.id,
+      name: p.name,
+      fileName: p.source.fileName,
+      durationSec: p.source.durationSec,
+      decisionVersion: p.decisionVersion,
+      createdAt: p.createdAt
+    }));
+  }
+
+  async inspectMediaFile(
+    filePath: string,
+    options: { allowedRoots?: string[]; includeLoudness?: boolean } = {}
+  ): Promise<{ facts: MediaFacts; loudness?: LoudnessMetrics }> {
+    const verified = await assertReadableMedia(filePath, this.mergedRoots(undefined, options.allowedRoots), this.config.allowAllPaths);
+    const facts = await probeMedia(verified, this.config.ffprobePath);
+    const loudness = options.includeLoudness && facts.hasAudio
+      ? await measureLoudness(verified, this.config.ffmpegPath)
+      : undefined;
+    return { facts, loudness };
+  }
+
+  async getCapabilities(): Promise<{
+    ffmpegAvailable: boolean;
+    hardwareEncoder: string;
+    supportedVideoFormats: readonly string[];
+    supportedAudioFormats: readonly string[];
+    supportedDataFormats: readonly string[];
+    modelsRoot: string;
+    cachedModels: string[];
+    allowAllPaths: boolean;
+    allowedRoots: string[];
+  }> {
+    let ffmpegAvailable = false;
+    let hardwareEncoder = "libx264";
+    try {
+      await runBinary(this.config.ffmpegPath, ["-version"], { timeoutMs: 5000 });
+      ffmpegAvailable = true;
+      hardwareEncoder = await detectVideoEncoder(this.config.ffmpegPath);
+    } catch {
+    }
+    let cachedModels: string[] = [];
+    try {
+      cachedModels = await fs.readdir(this.config.modelsRoot);
+    } catch {
+    }
+    return {
+      ffmpegAvailable,
+      hardwareEncoder,
+      supportedVideoFormats: VIDEO_EXPORT_FORMATS,
+      supportedAudioFormats: AUDIO_EXPORT_FORMATS,
+      supportedDataFormats: ["srt", "vtt", "words_json", "decisions", "report"],
+      modelsRoot: this.config.modelsRoot,
+      cachedModels,
+      allowAllPaths: this.config.allowAllPaths,
+      allowedRoots: this.config.allowedRoots
+    };
+  }
+
+  async setupModels(options: {
+    model?: string;
+    kind?: "transformers" | "ggml" | "silero";
+  } = {}): Promise<{ path: string; kind: string; modelId: string }> {
+    const kind = options.kind ?? "transformers";
+    const model = options.model ?? (kind === "ggml" ? "small" : this.config.defaultModel);
+    return downloadModelAsset(model, this.config.modelsRoot, kind);
   }
 
   analyze(
@@ -154,6 +244,39 @@ export class RevoxService {
       const project = await this.store.loadProject(projectId);
       const preset = options.preset ?? project.preset;
       const silenceCfg = SILENCE_PRESETS[preset];
+
+      if (!project.source.hasAudio) {
+        const emptyTranscript: TranscriptData = {
+          model: "none",
+          backend: "none",
+          language: options.language ?? "auto",
+          createdAt: new Date().toISOString(),
+          sentences: [],
+          words: [],
+          untranscribedRegions: []
+        };
+        const emptyCandidates: CandidatesData = {
+          sensitivity: "medium",
+          createdAt: new Date().toISOString(),
+          items: [],
+          takeGroups: []
+        };
+        await Promise.all([
+          this.store.saveSpeechMap(projectId, []),
+          this.store.saveTranscript(projectId, emptyTranscript),
+          this.store.saveCandidates(projectId, emptyCandidates)
+        ]);
+        return {
+          projectId,
+          speechRegions: 0,
+          sentences: 0,
+          words: 0,
+          untranscribedRegions: 0,
+          candidates: 0,
+          takeGroups: 0
+        };
+      }
+
       const cacheKey = {
         sha256: project.source.sha256,
         language: options.language ?? "auto",
@@ -368,6 +491,20 @@ export class RevoxService {
     } = {}
   ): Promise<SilenceAnalysisResult & { appliedVersion: number; dryRun: boolean }> {
     const project = await this.store.loadProject(projectId);
+    const decisions = await this.store.loadDecisions(projectId);
+    if (!project.source.hasAudio) {
+      return {
+        speechMap: [],
+        proposals: [],
+        noiseFloorDb: -90,
+        thresholdDb: -50,
+        vadEngine: "none",
+        report: { pausesFound: 0, pausesRemoved: 0, pausesShortened: 0, screenProtected: 0, secondsSaved: 0 },
+        appliedVersion: decisions.version,
+        dryRun: Boolean(options.dryRun)
+      };
+    }
+
     const baseCfg = SILENCE_PRESETS[options.preset ?? project.preset];
     const cfg: SilenceConfig = {
       minPauseSec: options.minPauseSec ?? baseCfg.minPauseSec,
@@ -396,7 +533,6 @@ export class RevoxService {
     });
     await this.store.saveSpeechMap(projectId, result.speechMap);
 
-    const decisions = await this.store.loadDecisions(projectId);
     if (options.dryRun) {
       return { ...result, appliedVersion: decisions.version, dryRun: true };
     }
@@ -436,7 +572,7 @@ export class RevoxService {
       sensitivity: options.sensitivity ?? "medium",
       useEmbeddings: options.useEmbeddings,
       restartCues: options.restartCues,
-      analysisWavPath: project.working.analysisWavPath,
+      analysisWavPath: project.source.hasAudio ? project.working.analysisWavPath : undefined,
       config: this.config
     });
     await this.store.saveCandidates(projectId, candidates);
@@ -545,8 +681,10 @@ export class RevoxService {
       outputType?: "video" | "audio" | "both";
       format?: string;
       quality?: QualityTier;
+      overrides?: RenderOverrides;
       baseName?: string;
       outputDir?: string;
+      allowedRoots?: string[];
     }
   ): JobRecord<{ outputPath: string; durationSec: number; segments: number }> {
     return this.jobs.enqueue("clip_cut", projectId, async (ctx) => {
@@ -571,9 +709,9 @@ export class RevoxService {
       }
 
       const defaultExt = options.outputType === "audio" ? ".wav" : project.source.hasVideo ? ".mp4" : ".wav";
-      const ext = options.format ? (options.format.startsWith(".") ? options.format : `.${options.format}`) : defaultExt;
+      const ext = options.format ? normalizeExtension(options.format) : defaultExt;
       const outDir = options.outputDir
-        ? await assertAllowedPath(options.outputDir, this.config.allowedRoots)
+        ? await assertAllowedPath(options.outputDir, this.mergedRoots(project, options.allowedRoots), this.config.allowAllPaths)
         : this.store.exportsDir(projectId);
       const outPath = await allocateUniquePath(outDir, options.baseName ?? `${project.name}-clip`, ext, [
         project.source.sourcePath
@@ -593,6 +731,7 @@ export class RevoxService {
         hasAudio: project.source.hasAudio,
         outputType: options.outputType ?? "both",
         quality: options.quality ?? "standard",
+        overrides: options.overrides,
         encoder: project.hardwareEncoder,
         workDir: this.store.workingDir(projectId),
         config: this.config,
@@ -613,17 +752,21 @@ export class RevoxService {
     format?: string;
     quality?: QualityTier;
     crossfadeMs?: number;
+    overrides?: RenderOverrides;
     baseName?: string;
     outputDir?: string;
+    allowedRoots?: string[];
   }): JobRecord<{ outputPath: string; conversions: JoinClipConversion[]; durationSec: number }> {
     return this.jobs.enqueue("clips_join", options.projectId, async (ctx) => {
+      const project = options.projectId ? await this.store.loadProject(options.projectId) : undefined;
+      const roots = this.mergedRoots(project, options.allowedRoots);
       const verified: string[] = [];
       for (const file of options.inputs) {
-        verified.push(await assertReadableMedia(file, this.config.allowedRoots));
+        verified.push(await assertReadableMedia(file, roots, this.config.allowAllPaths));
       }
-      const ext = options.format ? (options.format.startsWith(".") ? options.format : `.${options.format}`) : ".mp4";
+      const ext = options.format ? normalizeExtension(options.format) : ".mp4";
       const targetDir = options.outputDir
-        ? await assertAllowedPath(options.outputDir, this.config.allowedRoots)
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
         : options.projectId
           ? this.store.exportsDir(options.projectId)
           : path.join(this.config.storeRoot, "_joined");
@@ -636,7 +779,187 @@ export class RevoxService {
         protectedSourcePaths: verified,
         quality: options.quality ?? "standard",
         crossfadeMs: options.crossfadeMs,
+        overrides: options.overrides,
         workDir: options.projectId ? this.store.workingDir(options.projectId) : path.join(targetDir, ".work"),
+        config: this.config,
+        signal: ctx.signal
+      });
+    });
+  }
+
+  convertMediaJob(options: {
+    projectId?: string;
+    inputPath?: string;
+    format: string;
+    extractAudio?: boolean;
+    stripVideo?: boolean;
+    stripAudio?: boolean;
+    streamCopy?: boolean;
+    quality?: QualityTier;
+    overrides?: RenderOverrides;
+    outputDir?: string;
+    baseName?: string;
+    allowedRoots?: string[];
+  }): JobRecord<{ outputPath: string; facts: MediaFacts }> {
+    return this.jobs.enqueue("media_convert", options.projectId, async (ctx) => {
+      const project = options.projectId ? await this.store.loadProject(options.projectId) : undefined;
+      const roots = this.mergedRoots(project, options.allowedRoots);
+      const sourcePath = project
+        ? project.working.cfrVideoPath ?? project.source.sourcePath
+        : options.inputPath
+          ? await assertReadableMedia(options.inputPath, roots, this.config.allowAllPaths)
+          : (() => {
+              throw new RevoxError("MISSING_SOURCE", "Provide either projectId or inputPath.", "Specify a valid projectId or file path.");
+            })();
+      const protectedPaths = project ? [project.source.sourcePath] : [sourcePath];
+      const ext = normalizeExtension(options.format);
+      const base = options.baseName ?? `${path.parse(sourcePath).name}-converted`;
+      const outDir = options.outputDir
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
+        : project
+          ? this.store.exportsDir(project.id)
+          : path.dirname(sourcePath);
+      const outPath = await allocateUniquePath(outDir, base, ext, protectedPaths);
+
+      ctx.updateProgress(25, `converting to ${ext}`);
+      return convertMedia({
+        sourcePath,
+        outputPath: outPath,
+        protectedSourcePaths: protectedPaths,
+        extractAudio: options.extractAudio,
+        stripVideo: options.stripVideo,
+        stripAudio: options.stripAudio,
+        streamCopy: options.streamCopy,
+        quality: options.quality ?? "standard",
+        overrides: options.overrides,
+        encoder: project?.hardwareEncoder,
+        config: this.config,
+        signal: ctx.signal
+      });
+    });
+  }
+
+  editVideoJob(options: Omit<VideoEditOptions, "sourcePath" | "outputPath" | "protectedSourcePaths" | "config"> & {
+    projectId?: string;
+    inputPath?: string;
+    format?: string;
+    outputDir?: string;
+    baseName?: string;
+    allowedRoots?: string[];
+  }): JobRecord<{ outputPath: string; facts: MediaFacts }> {
+    return this.jobs.enqueue("video_edit", options.projectId, async (ctx) => {
+      const project = options.projectId ? await this.store.loadProject(options.projectId) : undefined;
+      const roots = this.mergedRoots(project, options.allowedRoots);
+      const sourcePath = project
+        ? project.working.cfrVideoPath ?? project.source.sourcePath
+        : options.inputPath
+          ? await assertReadableMedia(options.inputPath, roots, this.config.allowAllPaths)
+          : (() => {
+              throw new RevoxError("MISSING_SOURCE", "Provide either projectId or inputPath.", "Specify a valid projectId or video path.");
+            })();
+      const protectedPaths = project ? [project.source.sourcePath] : [sourcePath];
+      const ext = normalizeExtension(options.format ?? (path.extname(sourcePath) || ".mp4"));
+      const outDir = options.outputDir
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
+        : project
+          ? this.store.exportsDir(project.id)
+          : path.dirname(sourcePath);
+      const outPath = await allocateUniquePath(outDir, options.baseName ?? `${path.parse(sourcePath).name}-edited`, ext, protectedPaths);
+
+      let burnPath: string | undefined;
+      if (options.burnSubtitlesPath) {
+        burnPath = await assertReadableMedia(options.burnSubtitlesPath, roots, this.config.allowAllPaths);
+      }
+
+      ctx.updateProgress(25, "applying video edits");
+      return editVideo({
+        ...options,
+        sourcePath,
+        outputPath: outPath,
+        protectedSourcePaths: protectedPaths,
+        burnSubtitlesPath: burnPath,
+        encoder: project?.hardwareEncoder,
+        config: this.config,
+        signal: ctx.signal
+      });
+    });
+  }
+
+  editAudioJob(options: Omit<AudioEditOptions, "sourcePath" | "outputPath" | "protectedSourcePaths" | "config"> & {
+    projectId?: string;
+    inputPath?: string;
+    format?: string;
+    outputDir?: string;
+    baseName?: string;
+    allowedRoots?: string[];
+  }): JobRecord<{ outputPath: string; facts: MediaFacts }> {
+    return this.jobs.enqueue("audio_edit", options.projectId, async (ctx) => {
+      const project = options.projectId ? await this.store.loadProject(options.projectId) : undefined;
+      const roots = this.mergedRoots(project, options.allowedRoots);
+      const sourcePath = project
+        ? project.working.audioWavPath || project.source.sourcePath
+        : options.inputPath
+          ? await assertReadableMedia(options.inputPath, roots, this.config.allowAllPaths)
+          : (() => {
+              throw new RevoxError("MISSING_SOURCE", "Provide either projectId or inputPath.", "Specify a valid projectId or audio path.");
+            })();
+      const protectedPaths = project ? [project.source.sourcePath] : [sourcePath];
+      const ext = normalizeExtension(options.format ?? (isAudioOnlyExtension(sourcePath) ? path.extname(sourcePath) : ".wav"));
+      const outDir = options.outputDir
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
+        : project
+          ? this.store.exportsDir(project.id)
+          : path.dirname(sourcePath);
+      const outPath = await allocateUniquePath(outDir, options.baseName ?? `${path.parse(sourcePath).name}-audio`, ext, protectedPaths);
+
+      ctx.updateProgress(25, "applying audio edits");
+      return editAudio({
+        ...options,
+        sourcePath,
+        outputPath: outPath,
+        protectedSourcePaths: protectedPaths,
+        config: this.config,
+        signal: ctx.signal
+      });
+    });
+  }
+
+  extractThumbnailJob(options: {
+    projectId?: string;
+    inputPath?: string;
+    timeSec?: number;
+    width?: number;
+    format?: "png" | "jpg" | "webp";
+    outputDir?: string;
+    baseName?: string;
+    allowedRoots?: string[];
+  }): JobRecord<{ outputPath: string; timeSec: number }> {
+    return this.jobs.enqueue("thumbnail_extract", options.projectId, async (ctx) => {
+      const project = options.projectId ? await this.store.loadProject(options.projectId) : undefined;
+      const roots = this.mergedRoots(project, options.allowedRoots);
+      const sourcePath = project
+        ? project.working.cfrVideoPath ?? project.source.sourcePath
+        : options.inputPath
+          ? await assertReadableMedia(options.inputPath, roots, this.config.allowAllPaths)
+          : (() => {
+              throw new RevoxError("MISSING_SOURCE", "Provide either projectId or inputPath.", "Specify a valid projectId or video path.");
+            })();
+      const protectedPaths = project ? [project.source.sourcePath] : [sourcePath];
+      const ext = `.${options.format ?? "png"}`;
+      const outDir = options.outputDir
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
+        : project
+          ? this.store.exportsDir(project.id)
+          : path.dirname(sourcePath);
+      const outPath = await allocateUniquePath(outDir, options.baseName ?? `${path.parse(sourcePath).name}-thumb`, ext, protectedPaths);
+
+      ctx.updateProgress(40, "extracting frame");
+      return extractThumbnail({
+        sourcePath,
+        outputPath: outPath,
+        protectedSourcePaths: protectedPaths,
+        timeSec: options.timeSec,
+        width: options.width,
         config: this.config,
         signal: ctx.signal
       });
@@ -646,10 +969,11 @@ export class RevoxService {
   async syncAudio(
     projectId: string,
     externalAudioPath: string,
-    maxOffsetSec = 30
+    maxOffsetSec = 30,
+    allowedRoots?: string[]
   ): Promise<AudioSyncResult> {
     const project = await this.store.loadProject(projectId);
-    const verified = await assertReadableMedia(externalAudioPath, this.config.allowedRoots);
+    const verified = await assertReadableMedia(externalAudioPath, this.mergedRoots(project, allowedRoots), this.config.allowAllPaths);
     return analyzeAudioSync(
       project.working.analysisWavPath,
       verified,
@@ -671,11 +995,13 @@ export class RevoxService {
       crossfadeMs?: number;
       format?: string;
       outputDir?: string;
+      allowedRoots?: string[];
     }
   ): JobRecord<{ outputPath: string; durationSec: number; sync?: AudioSyncResult }> {
     return this.jobs.enqueue("audio_merge", projectId, async (ctx) => {
       const project = await this.store.loadProject(projectId);
-      const secondary = await assertReadableMedia(options.secondaryAudioPath, this.config.allowedRoots);
+      const roots = this.mergedRoots(project, options.allowedRoots);
+      const secondary = await assertReadableMedia(options.secondaryAudioPath, roots, this.config.allowAllPaths);
       let sync: AudioSyncResult | undefined;
       let offsetMs = options.offsetMs ?? 0;
       let driftPpm = options.driftPpm ?? 0;
@@ -694,9 +1020,9 @@ export class RevoxService {
       }
 
       const defaultExt = project.source.hasVideo && options.mode !== "append" ? ".mp4" : ".wav";
-      const ext = options.format ? (options.format.startsWith(".") ? options.format : `.${options.format}`) : defaultExt;
+      const ext = options.format ? normalizeExtension(options.format) : defaultExt;
       const outDir = options.outputDir
-        ? await assertAllowedPath(options.outputDir, this.config.allowedRoots)
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
         : this.store.exportsDir(projectId);
       const outPath = await allocateUniquePath(outDir, `${project.name}-${options.mode}`, ext, [
         project.source.sourcePath,
@@ -733,6 +1059,9 @@ export class RevoxService {
   }> {
     return this.jobs.enqueue("audio_enhance", projectId, async (ctx) => {
       const project = await this.store.loadProject(projectId);
+      if (!project.source.hasAudio) {
+        throw new RevoxError("NO_AUDIO_STREAM", "Project media has no audio stream to enhance.", "Provide media with an audio stream.");
+      }
       const settings: EnhanceOptions = {
         ...DEFAULT_ENHANCE_OPTIONS,
         ...options
@@ -796,9 +1125,10 @@ export class RevoxService {
       ]);
 
       ctx.updateProgress(30, "rendering preview clip");
+      const useEnhancedFile = options.enhance && project.working.enhancedAudioPath;
       const res = await renderCutSegments({
         sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
-        audioOverridePath: options.enhance ? project.working.enhancedAudioPath : undefined,
+        audioOverridePath: useEnhancedFile ? project.working.enhancedAudioPath : undefined,
         outputPath: outPath,
         protectedSourcePaths: [project.source.sourcePath],
         keptRanges: ranges,
@@ -809,7 +1139,7 @@ export class RevoxService {
         hasAudio: project.source.hasAudio,
         quality: "draft",
         encoder: project.hardwareEncoder,
-        enhance: options.enhance ? (project.activeEnhance ?? DEFAULT_ENHANCE_OPTIONS) : undefined,
+        enhance: options.enhance && !useEnhancedFile ? (project.activeEnhance ?? DEFAULT_ENHANCE_OPTIONS) : undefined,
         workDir: this.store.workingDir(projectId),
         config: this.config,
         signal: ctx.signal
@@ -834,8 +1164,11 @@ export class RevoxService {
       renderMode?: RenderMode;
       script?: "mixed" | "roman";
       enhance?: boolean;
+      burnSubtitles?: boolean;
+      overrides?: RenderOverrides;
       outputDir?: string;
       baseName?: string;
+      allowedRoots?: string[];
     }
   ): JobRecord<{
     projectId: string;
@@ -853,69 +1186,34 @@ export class RevoxService {
       const transcript = await this.store.loadTranscript(projectId);
       const keptSegments = computeKeptSegments(project.source.durationSec, decisions.entries);
       const keptRanges = keptSegments.map((s) => ({ start: s.sourceStart, end: s.sourceEnd }));
+      const roots = this.mergedRoots(project, options.allowedRoots);
       const outputDir = options.outputDir
-        ? await assertAllowedPath(options.outputDir, this.config.allowedRoots)
+        ? await assertAllowedPath(options.outputDir, roots, this.config.allowAllPaths)
         : this.store.exportsDir(projectId);
       const baseName = options.baseName ?? `${project.name}-edited`;
       const files: Record<string, string> = {};
 
-      const mediaFormats = options.formats.filter((fmt) =>
-        ["mp4", "mkv", "mov", "webm", "wav", "m4a", "mp3", "flac"].includes(fmt)
-      );
-
-      for (let i = 0; i < mediaFormats.length; i += 1) {
-        const fmt = mediaFormats[i]!;
-        ctx.updateProgress(10 + Math.round((i / Math.max(1, mediaFormats.length)) * 65), `rendering ${fmt}`);
-        const outPath = await allocateUniquePath(outputDir, baseName, `.${fmt}`, [project.source.sourcePath]);
-        const audioOnly = isAudioOnlyExtension(`.${fmt}`);
-
-        if (options.renderMode === "smart" && !audioOnly && !options.enhance) {
-          const smart = await smartRender({
-            sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
-            audioOverridePath: project.working.enhancedAudioPath,
-            outputPath: outPath,
-            protectedSourcePaths: [project.source.sourcePath],
-            keptRanges,
-            fps: project.source.fps,
-            sampleRate: project.source.sampleRate,
-            channels: project.source.channels,
-            hasVideo: project.source.hasVideo,
-            hasAudio: project.source.hasAudio,
-            quality: options.quality ?? "standard",
-            encoder: project.hardwareEncoder,
-            workDir: this.store.workingDir(projectId),
-            config: this.config,
-            signal: ctx.signal
-          });
-          files[fmt] = smart.outputPath;
-        } else {
-          const rendered = await renderCutSegments({
-            sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
-            audioOverridePath: options.enhance ? project.working.enhancedAudioPath : undefined,
-            outputPath: outPath,
-            protectedSourcePaths: [project.source.sourcePath],
-            keptRanges,
-            fps: project.source.fps,
-            sampleRate: project.source.sampleRate,
-            channels: project.source.channels,
-            hasVideo: project.source.hasVideo,
-            hasAudio: project.source.hasAudio,
-            outputType: audioOnly ? "audio" : "both",
-            quality: options.quality ?? "standard",
-            encoder: project.hardwareEncoder,
-            enhance: options.enhance ? (project.activeEnhance ?? DEFAULT_ENHANCE_OPTIONS) : undefined,
-            workDir: this.store.workingDir(projectId),
-            config: this.config,
-            signal: ctx.signal
-          });
-          files[fmt] = rendered.outputPath;
-        }
+      let audioOverridePath = options.enhance === false ? undefined : project.working.enhancedAudioPath;
+      if (options.enhance && project.source.hasAudio && !audioOverridePath) {
+        ctx.updateProgress(10, "running two-pass voice polish");
+        const enhOut = path.join(this.store.workingDir(projectId), "enhanced.wav");
+        await enhanceAudio({
+          inputWavPath: project.working.audioWavPath,
+          outputPath: enhOut,
+          protectedSourcePaths: [project.source.sourcePath],
+          settings: project.activeEnhance ?? DEFAULT_ENHANCE_OPTIONS,
+          config: this.config,
+          signal: ctx.signal
+        });
+        project.working.enhancedAudioPath = enhOut;
+        await this.store.saveProject(project);
+        audioOverridePath = enhOut;
       }
 
       const projectedWords = transcript ? projectWordsToOutputTimeline(transcript.words, keptSegments) : [];
       const cues = buildSubtitleCues(projectedWords, { script: options.script ?? "mixed" });
 
-      if (options.formats.includes("srt")) {
+      if (options.formats.includes("srt") || options.burnSubtitles) {
         const srtPath = await allocateUniquePath(outputDir, baseName, ".srt", [project.source.sourcePath]);
         await fs.writeFile(srtPath, formatSrt(cues), "utf8");
         files.srt = srtPath;
@@ -937,6 +1235,78 @@ export class RevoxService {
         const edlPath = await allocateUniquePath(outputDir, `${baseName}-decisions`, ".json", [project.source.sourcePath]);
         await fs.writeFile(edlPath, JSON.stringify(exportEditCodeEDL(project, decisions), null, 2), "utf8");
         files.decisions = edlPath;
+      }
+
+      const mediaFormats = options.formats.filter((fmt) => isVideoExtension(fmt) || isAudioOnlyExtension(fmt));
+      const burnPath = options.burnSubtitles && cues.length > 0 ? files.srt : undefined;
+
+      for (let i = 0; i < mediaFormats.length; i += 1) {
+        const fmt = mediaFormats[i]!;
+        ctx.updateProgress(20 + Math.round((i / Math.max(1, mediaFormats.length)) * 65), `rendering ${fmt}`);
+        const ext = normalizeExtension(fmt);
+        const outPath = await allocateUniquePath(outputDir, baseName, ext, [project.source.sourcePath]);
+        const audioOnly = isAudioOnlyExtension(fmt);
+
+        if (
+          options.renderMode === "stream_copy" &&
+          keptRanges.length === 1 &&
+          keptRanges[0]!.start < 0.05 &&
+          Math.abs(keptRanges[0]!.end - project.source.durationSec) < 0.1 &&
+          !burnPath &&
+          !audioOverridePath &&
+          !options.overrides
+        ) {
+          const converted = await convertMedia({
+            sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
+            outputPath: outPath,
+            protectedSourcePaths: [project.source.sourcePath],
+            extractAudio: audioOnly,
+            streamCopy: true,
+            config: this.config,
+            signal: ctx.signal
+          });
+          files[fmt] = converted.outputPath;
+        } else if (options.renderMode === "smart" && !audioOnly && !burnPath && !options.overrides && !audioOverridePath) {
+          const smart = await smartRender({
+            sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
+            outputPath: outPath,
+            protectedSourcePaths: [project.source.sourcePath],
+            keptRanges,
+            fps: project.source.fps,
+            sampleRate: project.source.sampleRate,
+            channels: project.source.channels,
+            hasVideo: project.source.hasVideo,
+            hasAudio: project.source.hasAudio,
+            quality: options.quality ?? "standard",
+            encoder: project.hardwareEncoder,
+            workDir: this.store.workingDir(projectId),
+            config: this.config,
+            signal: ctx.signal
+          });
+          files[fmt] = smart.outputPath;
+        } else {
+          const rendered = await renderCutSegments({
+            sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
+            audioOverridePath,
+            outputPath: outPath,
+            protectedSourcePaths: [project.source.sourcePath],
+            keptRanges,
+            fps: project.source.fps,
+            sampleRate: project.source.sampleRate,
+            channels: project.source.channels,
+            hasVideo: project.source.hasVideo,
+            hasAudio: project.source.hasAudio,
+            outputType: audioOnly ? "audio" : "both",
+            quality: options.quality ?? "standard",
+            encoder: project.hardwareEncoder,
+            overrides: options.overrides,
+            burnSubtitlesPath: audioOnly ? undefined : burnPath,
+            workDir: this.store.workingDir(projectId),
+            config: this.config,
+            signal: ctx.signal
+          });
+          files[fmt] = rendered.outputPath;
+        }
       }
 
       const removals = resolveEffectiveRemovals(decisions.entries);
@@ -974,20 +1344,32 @@ export class RevoxService {
     mediaFile: string,
     options: {
       outputPath?: string;
+      outputDir?: string;
+      formats?: Array<"srt" | "vtt" | "words_json">;
       script?: "mixed" | "roman";
       language?: string;
       model?: string;
       backend?: TranscribeBackend;
       cutSilence?: boolean;
       preset?: PresetName;
+      allowedRoots?: string[];
       customAdapter?: CustomAsrAdapter;
     } = {}
-  ): Promise<{ projectId: string; srtPath: string; cueCount: number; wordCount: number }> {
+  ): Promise<{ projectId: string; srtPath: string; files: Record<string, string>; cueCount: number; wordCount: number }> {
     const resolved = path.resolve(mediaFile);
+    const roots = this.mergedRoots(undefined, [...(options.allowedRoots ?? []), path.dirname(resolved)]);
+    if (options.outputPath) {
+      roots.push(path.dirname(path.resolve(options.outputPath)));
+    }
+    if (options.outputDir) {
+      roots.push(path.resolve(options.outputDir));
+    }
+
+    const verified = await assertReadableMedia(resolved, roots, this.config.allowAllPaths);
     const created = await this.createProject({
-      files: [resolved],
+      files: [verified],
       preset: options.preset ?? "natural",
-      allowedRoots: [path.dirname(resolved)],
+      allowedRoots: roots,
       generateProxy: false
     });
     const analyzeJob = this.analyze(created.projectId, {
@@ -1007,18 +1389,26 @@ export class RevoxService {
       await this.removeSilence(created.projectId, { preset: options.preset });
     }
 
-    const outDir = options.outputPath ? path.dirname(path.resolve(options.outputPath)) : path.dirname(resolved);
-    const baseName = options.outputPath ? path.parse(options.outputPath).name : path.parse(resolved).name;
+    const outDir = options.outputPath
+      ? path.dirname(path.resolve(options.outputPath))
+      : options.outputDir
+        ? path.resolve(options.outputDir)
+        : path.dirname(verified);
+    const baseName = options.outputPath ? path.parse(options.outputPath).name : path.parse(verified).name;
+    const formats = options.formats && options.formats.length > 0 ? options.formats : (["srt"] as const);
     const exportJob = this.exportProject(created.projectId, {
-      formats: ["srt"],
+      formats: [...formats],
       script: options.script ?? "mixed",
       outputDir: outDir,
-      baseName
+      baseName,
+      allowedRoots: roots
     });
     const exported = await this.jobs.waitFor<{ files: Record<string, string> }>(exportJob.id);
-    if (exported.status === "failed" || !exported.result?.files.srt) {
+    if (exported.status === "failed") {
       throw new RevoxError("SRT_EXPORT_FAILED", exported.error ?? "SRT export failed", "Verify output path permissions.");
     }
+    const files = exported.result?.files ?? {};
+    const srtPath = files.srt ?? Object.values(files)[0] ?? "";
     const transcript = await this.requireTranscript(created.projectId);
     const decisions = await this.store.loadDecisions(created.projectId);
     const kept = computeKeptSegments(created.mediaFacts.durationSec, decisions.entries);
@@ -1027,7 +1417,8 @@ export class RevoxService {
     });
     return {
       projectId: created.projectId,
-      srtPath: exported.result.files.srt,
+      srtPath,
+      files,
       cueCount: cues.length,
       wordCount: transcript.words.length
     };
@@ -1062,6 +1453,16 @@ export class RevoxService {
       this.store.loadSpeechMap(projectId)
     ]);
     return { project, decisions, transcript, candidates, speechMap };
+  }
+
+  private mergedRoots(project?: ProjectRecord, extraRoots?: string[]): string[] {
+    return Array.from(
+      new Set([
+        ...this.config.allowedRoots,
+        ...(project?.allowedRoots ?? []),
+        ...(extraRoots ?? [])
+      ])
+    );
   }
 
   private async requireTranscript(projectId: string): Promise<TranscriptData> {

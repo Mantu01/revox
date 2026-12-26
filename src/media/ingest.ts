@@ -66,7 +66,7 @@ export async function ingestMedia(
 
   let cfrVideoPath: string | undefined;
   if (facts.hasVideo && facts.isVfr) {
-    cfrVideoPath = path.join(workingDir, "cfr.mp4");
+    cfrVideoPath = path.join(workingDir, "cfr.mkv");
     const targetFps = Math.max(15, Math.min(120, Math.round(facts.fps)));
     await runBinary(
       config.ffmpegPath,
@@ -80,14 +80,14 @@ export async function ingestMedia(
         "cfr",
         "-r",
         String(targetFps),
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p",
         "-c:v",
         "libx264",
         "-preset",
         "fast",
         "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
+        "16",
         ...(facts.hasAudio ? ["-c:a", "pcm_s16le"] : ["-an"]),
         cfrVideoPath
       ],
@@ -107,15 +107,13 @@ export async function ingestMedia(
         "-i",
         cfrVideoPath ?? sourcePath,
         "-vf",
-        "scale='min(640,iw)':-2",
+        "scale='min(640,iw)':-2,format=yuv420p",
         "-c:v",
         "libx264",
         "-preset",
         "ultrafast",
         "-crf",
         "28",
-        "-pix_fmt",
-        "yuv420p",
         ...(facts.hasAudio ? ["-c:a", "aac", "-b:a", "96k"] : ["-an"]),
         "-movflags",
         "+faststart",

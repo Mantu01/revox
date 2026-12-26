@@ -1,10 +1,37 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { RevoxConfig } from "../types/index.js";
+import {
+  AUDIO_EXPORT_FORMATS,
+  DATA_EXPORT_FORMATS,
+  VIDEO_EXPORT_FORMATS,
+  type EditCodeEDL,
+  type RevoxConfig
+} from "../types/index.js";
 import { RevoxError, wrapUntrustedTranscript } from "../core/safety.js";
 import { RevoxService } from "../core/service.js";
 import { startReviewServer } from "../server/review-server.js";
 import { REVOX_AGENT_GUIDE } from "./guide.js";
+
+const ALL_EXPORT_FORMATS = [
+  ...VIDEO_EXPORT_FORMATS,
+  ...AUDIO_EXPORT_FORMATS,
+  ...DATA_EXPORT_FORMATS
+] as [string, ...string[]];
+
+const QUALITY_ENUM = z.enum(["draft", "standard", "high", "lossless"]);
+const VIDEO_CODEC_ENUM = z.enum(["auto", "h264", "hevc", "vp9", "av1", "prores", "copy"]);
+const AUDIO_CODEC_ENUM = z.enum(["auto", "aac", "mp3", "opus", "vorbis", "flac", "alac", "pcm", "copy"]);
+
+const OVERRIDES_SCHEMA = {
+  videoCodec: VIDEO_CODEC_ENUM.optional(),
+  audioCodec: AUDIO_CODEC_ENUM.optional(),
+  resolution: z.string().optional(),
+  fps: z.number().positive().max(240).optional(),
+  videoBitrate: z.string().optional(),
+  audioBitrate: z.string().optional(),
+  sampleRate: z.number().int().min(8000).max(192000).optional(),
+  channels: z.number().int().min(1).max(8).optional()
+};
 
 export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {}): {
   server: McpServer;
@@ -12,7 +39,7 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
 } {
   const service = new RevoxService(configOverrides);
   const server = new McpServer(
-    { name: "revox", version: "1.0.0" },
+    { name: "revox", version: "2.0.0" },
     { instructions: REVOX_AGENT_GUIDE }
   );
 
@@ -45,6 +72,40 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
   );
 
   server.registerTool(
+    "capabilities",
+    {
+      description: "Inspect available FFmpeg encoders, supported video/audio/subtitle formats, and cached local models.",
+      inputSchema: {}
+    },
+    () => handle(() => service.getCapabilities())
+  );
+
+  server.registerTool(
+    "setup_models",
+    {
+      description: "Download a local Whisper, Silero VAD, or multilingual embedding model for offline transcription.",
+      inputSchema: {
+        kind: z.enum(["transformers", "ggml", "silero"]).optional(),
+        model: z.string().optional()
+      }
+    },
+    (args) => handle(() => service.setupModels(args))
+  );
+
+  server.registerTool(
+    "media_inspect",
+    {
+      description: "Probe any audio or video file (streams, codecs, FPS, VFR, resolution, rotation, optional loudness) without altering it.",
+      inputSchema: {
+        filePath: z.string().min(1),
+        includeLoudness: z.boolean().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) => handle(() => service.inspectMediaFile(args.filePath, args))
+  );
+
+  server.registerTool(
     "project_create",
     {
       description: "Import audio or video files (any extension) non-destructively and return media facts.",
@@ -56,6 +117,37 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
       }
     },
     (args) => handle(() => service.createProject(args))
+  );
+
+  server.registerTool(
+    "project_list",
+    {
+      description: "List existing Revox editing projects in the project store.",
+      inputSchema: {}
+    },
+    () => handle(() => service.listProjects())
+  );
+
+  server.registerTool(
+    "project_info",
+    {
+      description: "Inspect project media facts, decision version, candidate counts, and working files.",
+      inputSchema: { projectId: z.string().min(1) }
+    },
+    (args) =>
+      handle(async () => {
+        const s = await service.getProjectSummary(args.projectId);
+        return {
+          project: s.project,
+          decisionVersion: s.decisions.version,
+          decisionCount: s.decisions.entries.length,
+          sentenceCount: s.transcript?.sentences.length ?? 0,
+          wordCount: s.transcript?.words.length ?? 0,
+          candidateCount: s.candidates?.items.length ?? 0,
+          takeGroupCount: s.candidates?.takeGroups.length ?? 0,
+          speechRegionCount: s.speechMap?.length ?? 0
+        };
+      })
   );
 
   server.registerTool(
@@ -237,7 +329,7 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
   server.registerTool(
     "clip_cut",
     {
-      description: "Render a frame-exact clip from time ranges, wordIds, or sentenceIds to a new file.",
+      description: "Render a frame-exact clip from time ranges, wordIds, or sentenceIds to any media format.",
       inputSchema: {
         projectId: z.string().min(1),
         ranges: z.array(z.object({ start: z.number().min(0), end: z.number().positive() })).optional(),
@@ -245,29 +337,241 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
         sentenceIds: z.array(z.string()).optional(),
         outputType: z.enum(["video", "audio", "both"]).optional(),
         format: z.string().optional(),
-        quality: z.enum(["draft", "standard", "high"]).optional(),
+        quality: QUALITY_ENUM.optional(),
+        ...OVERRIDES_SCHEMA,
         baseName: z.string().optional(),
-        outputDir: z.string().optional()
+        outputDir: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
       }
     },
-    (args) => handle(() => service.cutClip(args.projectId, args))
+    (args) =>
+      handle(() =>
+        service.cutClip(args.projectId, {
+          ...args,
+          overrides: pickOverrides(args)
+        })
+      )
   );
 
   server.registerTool(
     "clips_join",
     {
-      description: "Normalize and join multiple audio/video clips cleanly into a brand new file.",
+      description: "Normalize and join multiple audio/video clips cleanly into a brand new file in any format.",
       inputSchema: {
         projectId: z.string().optional(),
         inputs: z.array(z.string().min(1)).min(1),
         format: z.string().optional(),
-        quality: z.enum(["draft", "standard", "high"]).optional(),
+        quality: QUALITY_ENUM.optional(),
         crossfadeMs: z.number().min(0).optional(),
+        ...OVERRIDES_SCHEMA,
         baseName: z.string().optional(),
-        outputDir: z.string().optional()
+        outputDir: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
       }
     },
-    (args) => handle(() => service.joinClipsJob(args))
+    (args) =>
+      handle(() =>
+        service.joinClipsJob({
+          ...args,
+          overrides: pickOverrides(args)
+        })
+      )
+  );
+
+  server.registerTool(
+    "media_convert",
+    {
+      description: "Convert or remux any video/audio file (or project) into any desired video, audio, or GIF format non-destructively.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        inputPath: z.string().optional(),
+        format: z.string().min(1),
+        extractAudio: z.boolean().optional(),
+        stripVideo: z.boolean().optional(),
+        stripAudio: z.boolean().optional(),
+        streamCopy: z.boolean().optional(),
+        quality: QUALITY_ENUM.optional(),
+        ...OVERRIDES_SCHEMA,
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) =>
+      handle(() =>
+        service.convertMediaJob({
+          ...args,
+          overrides: pickOverrides(args)
+        })
+      )
+  );
+
+  server.registerTool(
+    "video_edit",
+    {
+      description: "Non-destructive video editing: trim, crop, aspect ratio (16:9, 9:16, 1:1, 4:5, 4:3), resize, rotate/flip, speed, fades, mute, and subtitle burn-in.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        inputPath: z.string().optional(),
+        format: z.string().optional(),
+        trim: z.object({ start: z.number().min(0), end: z.number().positive() }).optional(),
+        aspectRatio: z.enum(["16:9", "9:16", "1:1", "4:5", "4:3"]).optional(),
+        crop: z.object({
+          width: z.number().int().positive(),
+          height: z.number().int().positive(),
+          x: z.number().int().min(0).optional(),
+          y: z.number().int().min(0).optional()
+        }).optional(),
+        rotateDeg: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).optional(),
+        flipHorizontal: z.boolean().optional(),
+        flipVertical: z.boolean().optional(),
+        speed: z.number().min(0.25).max(8).optional(),
+        fadeInSec: z.number().min(0).optional(),
+        fadeOutSec: z.number().min(0).optional(),
+        muteAudio: z.boolean().optional(),
+        burnSubtitlesPath: z.string().optional(),
+        quality: QUALITY_ENUM.optional(),
+        ...OVERRIDES_SCHEMA,
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) =>
+      handle(() =>
+        service.editVideoJob({
+          ...args,
+          overrides: pickOverrides(args)
+        })
+      )
+  );
+
+  server.registerTool(
+    "audio_edit",
+    {
+      description: "Non-destructive audio editing: trim, gain (dB), speed, pitch shift (semitones), fades, studio voice presets, and channel/sample-rate conversion.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        inputPath: z.string().optional(),
+        format: z.string().optional(),
+        trim: z.object({ start: z.number().min(0), end: z.number().positive() }).optional(),
+        gainDb: z.number().min(-40).max(40).optional(),
+        speed: z.number().min(0.25).max(8).optional(),
+        pitchSemitones: z.number().min(-12).max(12).optional(),
+        fadeInSec: z.number().min(0).optional(),
+        fadeOutSec: z.number().min(0).optional(),
+        preset: z.enum(["podcast", "youtube", "broadcast", "clean_voice", "raw"]).optional(),
+        quality: QUALITY_ENUM.optional(),
+        ...OVERRIDES_SCHEMA,
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) =>
+      handle(() =>
+        service.editAudioJob({
+          ...args,
+          overrides: pickOverrides(args)
+        })
+      )
+  );
+
+  server.registerTool(
+    "subtitles_generate",
+    {
+      description: "Generate SRT, VTT, or word-timed JSON subtitles directly from any media file or existing project.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        filePath: z.string().optional(),
+        formats: z.array(z.enum(["srt", "vtt", "words_json"])).optional(),
+        script: z.enum(["mixed", "roman"]).optional(),
+        language: z.string().optional(),
+        model: z.string().optional(),
+        backend: z.enum(["auto", "transformers", "ffmpeg-whisper", "whisper-cli"]).optional(),
+        cutSilence: z.boolean().optional(),
+        preset: z.enum(["natural", "tight", "fast"]).optional(),
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) =>
+      handle(async () => {
+        if (args.projectId) {
+          return service.exportProject(args.projectId, {
+            formats: args.formats ?? ["srt"],
+            script: args.script,
+            outputDir: args.outputDir,
+            baseName: args.baseName,
+            allowedRoots: args.allowedRoots
+          });
+        }
+        if (!args.filePath) {
+          throw new RevoxError("MISSING_SOURCE", "Provide either projectId or filePath.", "Specify a filePath or projectId.");
+        }
+        return service.generateSrtDirect(args.filePath, {
+          formats: args.formats ?? ["srt"],
+          script: args.script,
+          language: args.language,
+          model: args.model,
+          backend: args.backend,
+          cutSilence: args.cutSilence,
+          preset: args.preset,
+          outputDir: args.outputDir,
+          allowedRoots: args.allowedRoots
+        });
+      })
+  );
+
+  server.registerTool(
+    "subtitles_burn",
+    {
+      description: "Hardcode (burn) an SRT/VTT subtitle file cleanly into a new video file.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        inputPath: z.string().optional(),
+        subtitlePath: z.string().min(1),
+        format: z.string().optional(),
+        quality: QUALITY_ENUM.optional(),
+        ...OVERRIDES_SCHEMA,
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) =>
+      handle(() =>
+        service.editVideoJob({
+          projectId: args.projectId,
+          inputPath: args.inputPath,
+          format: args.format,
+          burnSubtitlesPath: args.subtitlePath,
+          quality: args.quality,
+          overrides: pickOverrides(args),
+          outputDir: args.outputDir,
+          baseName: args.baseName ?? "subtitled",
+          allowedRoots: args.allowedRoots
+        })
+      )
+  );
+
+  server.registerTool(
+    "thumbnail_extract",
+    {
+      description: "Extract a crisp PNG, JPG, or WebP still frame from a video at a given timestamp.",
+      inputSchema: {
+        projectId: z.string().optional(),
+        inputPath: z.string().optional(),
+        timeSec: z.number().min(0).optional(),
+        width: z.number().int().min(64).max(7680).optional(),
+        format: z.enum(["png", "jpg", "webp"]).optional(),
+        outputDir: z.string().optional(),
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
+      }
+    },
+    (args) => handle(() => service.extractThumbnailJob(args))
   );
 
   server.registerTool(
@@ -277,10 +581,11 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
       inputSchema: {
         projectId: z.string().min(1),
         externalAudioPath: z.string().min(1),
-        maxOffsetSec: z.number().positive().optional()
+        maxOffsetSec: z.number().positive().optional(),
+        allowedRoots: z.array(z.string()).optional()
       }
     },
-    (args) => handle(() => service.syncAudio(args.projectId, args.externalAudioPath, args.maxOffsetSec))
+    (args) => handle(() => service.syncAudio(args.projectId, args.externalAudioPath, args.maxOffsetSec, args.allowedRoots))
   );
 
   server.registerTool(
@@ -297,7 +602,8 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
         duckingDb: z.number().optional(),
         crossfadeMs: z.number().min(0).optional(),
         format: z.string().optional(),
-        outputDir: z.string().optional()
+        outputDir: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
       }
     },
     (args) => handle(() => service.mergeAudioJob(args.projectId, args))
@@ -306,7 +612,7 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
   server.registerTool(
     "audio_enhance",
     {
-      description: "Run voice polish (denoise, high-pass, light compression, -14 LUFS loudness) or preview a range.",
+      description: "Run two-pass voice polish (denoise, high-pass, light compression, -14 LUFS loudness) or preview a range.",
       inputSchema: {
         projectId: z.string().min(1),
         denoise: z.boolean().optional(),
@@ -364,21 +670,29 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
   server.registerTool(
     "export",
     {
-      description: "Render new processed media, SRT/VTT/word JSON subtitles, decision list, and cut report.",
+      description: "Render processed video/audio in any supported format, SRT/VTT/word JSON subtitles, decision list, and cut report.",
       inputSchema: {
         projectId: z.string().min(1),
-        formats: z.array(
-          z.enum(["mp4", "mkv", "mov", "webm", "wav", "m4a", "mp3", "flac", "srt", "vtt", "words_json", "decisions", "report"])
-        ).min(1),
-        quality: z.enum(["draft", "standard", "high"]).optional(),
+        formats: z.array(z.enum(ALL_EXPORT_FORMATS)).min(1),
+        quality: QUALITY_ENUM.optional(),
         renderMode: z.enum(["reencode", "smart", "stream_copy"]).optional(),
         script: z.enum(["mixed", "roman"]).optional(),
         enhance: z.boolean().optional(),
+        burnSubtitles: z.boolean().optional(),
+        ...OVERRIDES_SCHEMA,
         outputDir: z.string().optional(),
-        baseName: z.string().optional()
+        baseName: z.string().optional(),
+        allowedRoots: z.array(z.string()).optional()
       }
     },
-    (args) => handle(() => service.exportProject(args.projectId, args))
+    (args) =>
+      handle(() =>
+        service.exportProject(args.projectId, {
+          ...args,
+          formats: args.formats as never,
+          overrides: pickOverrides(args)
+        })
+      )
   );
 
   server.registerTool(
@@ -390,5 +704,51 @@ export function createRevoxMcpServer(configOverrides: Partial<RevoxConfig> = {})
     (args) => handle(() => service.exportEditCode(args.projectId))
   );
 
+  server.registerTool(
+    "editcode_import",
+    {
+      description: "Import a revox.edl.v1 EditCode decision payload into a project.",
+      inputSchema: {
+        projectId: z.string().min(1),
+        edl: z.record(z.string(), z.unknown())
+      }
+    },
+    (args) => handle(() => service.importEditCode(args.projectId, args.edl as unknown as EditCodeEDL))
+  );
+
   return { server, service };
+}
+
+function pickOverrides(args: {
+  videoCodec?: "auto" | "h264" | "hevc" | "vp9" | "av1" | "prores" | "copy";
+  audioCodec?: "auto" | "aac" | "mp3" | "opus" | "vorbis" | "flac" | "alac" | "pcm" | "copy";
+  resolution?: string;
+  fps?: number;
+  videoBitrate?: string;
+  audioBitrate?: string;
+  sampleRate?: number;
+  channels?: number;
+}) {
+  const hasAny =
+    args.videoCodec ||
+    args.audioCodec ||
+    args.resolution ||
+    args.fps ||
+    args.videoBitrate ||
+    args.audioBitrate ||
+    args.sampleRate ||
+    args.channels;
+  if (!hasAny) {
+    return undefined;
+  }
+  return {
+    videoCodec: args.videoCodec,
+    audioCodec: args.audioCodec,
+    resolution: args.resolution,
+    fps: args.fps,
+    videoBitrate: args.videoBitrate,
+    audioBitrate: args.audioBitrate,
+    sampleRate: args.sampleRate,
+    channels: args.channels
+  };
 }

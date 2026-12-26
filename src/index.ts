@@ -13,6 +13,7 @@ export * from "./media/screen.js";
 export * from "./media/ingest.js";
 export * from "./media/cut-join.js";
 export * from "./media/smart-render.js";
+export * from "./media/transform.js";
 export * from "./audio/silence.js";
 export * from "./audio/sync.js";
 export * from "./audio/enhance.js";

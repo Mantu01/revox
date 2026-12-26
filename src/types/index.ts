@@ -260,6 +260,7 @@ export interface ProjectRecord {
   decisionVersion: number;
   activeEnhance?: EnhanceOptions;
   hardwareEncoder?: string;
+  allowedRoots?: string[];
 }
 
 export interface SubtitleCue {
@@ -271,24 +272,65 @@ export interface SubtitleCue {
   sentenceId?: string;
 }
 
-export type ExportFormat =
-  | "mp4"
-  | "mkv"
-  | "mov"
-  | "webm"
-  | "wav"
-  | "m4a"
-  | "mp3"
-  | "flac"
-  | "srt"
-  | "vtt"
-  | "words_json"
-  | "decisions"
-  | "report";
+export const VIDEO_EXPORT_FORMATS = [
+  "mp4",
+  "mkv",
+  "mov",
+  "webm",
+  "avi",
+  "ts",
+  "m2ts",
+  "m4v",
+  "flv",
+  "wmv",
+  "3gp",
+  "ogv",
+  "gif"
+] as const;
 
-export type QualityTier = "draft" | "standard" | "high";
+export const AUDIO_EXPORT_FORMATS = [
+  "wav",
+  "m4a",
+  "mp3",
+  "aac",
+  "flac",
+  "ogg",
+  "opus",
+  "wma",
+  "aiff",
+  "alac"
+] as const;
+
+export const DATA_EXPORT_FORMATS = [
+  "srt",
+  "vtt",
+  "words_json",
+  "decisions",
+  "report"
+] as const;
+
+export type VideoExportFormat = (typeof VIDEO_EXPORT_FORMATS)[number];
+export type AudioExportFormat = (typeof AUDIO_EXPORT_FORMATS)[number];
+export type DataExportFormat = (typeof DATA_EXPORT_FORMATS)[number];
+export type ExportFormat = VideoExportFormat | AudioExportFormat | DataExportFormat;
+
+export type QualityTier = "draft" | "standard" | "high" | "lossless";
+
+export type VideoCodecChoice = "auto" | "h264" | "hevc" | "vp9" | "av1" | "prores" | "copy";
+export type AudioCodecChoice = "auto" | "aac" | "mp3" | "opus" | "vorbis" | "flac" | "alac" | "pcm" | "copy";
 
 export type RenderMode = "reencode" | "smart" | "stream_copy";
+
+export interface RenderOverrides {
+  videoCodec?: VideoCodecChoice;
+  audioCodec?: AudioCodecChoice;
+  resolution?: string;
+  fps?: number;
+  videoBitrate?: string;
+  audioBitrate?: string;
+  sampleRate?: number;
+  channels?: number;
+}
 
 export interface QualityIssue {
   severity: "error" | "warning" | "info";
@@ -302,6 +344,7 @@ export interface RevoxConfig {
   storeRoot: string;
   modelsRoot: string;
   allowedRoots: string[];
+  allowAllPaths: boolean;
   ffmpegPath: string;
   ffprobePath: string;
   whisperCliPath?: string;
