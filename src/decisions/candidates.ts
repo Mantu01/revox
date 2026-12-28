@@ -356,9 +356,18 @@ async function trySentenceEmbeddings(
     transformers.env.allowLocalModels = true;
     const extractor = await transformers.pipeline("feature-extraction", config.embeddingModel);
     const vectors: number[][] = [];
-    for (const s of sentences) {
-      const out = (await extractor(s.text, { pooling: "mean", normalize: true })) as { data: Float32Array };
-      vectors.push(Array.from(out.data));
+    const batchSize = 64;
+    for (let i = 0; i < sentences.length; i += batchSize) {
+      const batch = sentences.slice(i, i + batchSize).map((s) => s.text);
+      const out = (await extractor(batch, { pooling: "mean", normalize: true })) as {
+        data: Float32Array;
+        dims?: number[];
+      };
+      const dim = out.dims?.[1] ?? Math.floor(out.data.length / Math.max(1, batch.length));
+      for (let row = 0; row < batch.length; row += 1) {
+        const start = row * dim;
+        vectors.push(Array.from(out.data.subarray(start, start + dim)));
+      }
     }
     return vectors;
   } catch {

@@ -15,6 +15,7 @@ import { RevoxError, assertNotSourcePath } from "../core/safety.js";
 import {
   audioCodecArgs,
   containerMuxArgs,
+  detectVideoEncoder,
   isAudioOnlyExtension,
   parseResolutionPreset,
   videoCodecArgs
@@ -133,9 +134,44 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
   await fs.mkdir(path.dirname(options.outputPath), { recursive: true });
   await fs.mkdir(options.workDir, { recursive: true });
 
+  let resolvedEncoder = "libx264";
+  if (wantsVideo) {
+    const detected = await detectVideoEncoder(options.config.ffmpegPath, options.signal);
+    resolvedEncoder = options.encoder ?? detected;
+  }
+  const quality = options.quality ?? "standard";
   const fadeSec = options.fadeSec ?? 0.015;
   const totalSourceEnd = Math.max(...segments.map((s) => s.sourceEnd));
   const useSeparateAudio = Boolean(options.audioOverridePath && wantsAudio);
+
+  const batchSupportedExts = new Set([".mp4", ".mov", ".mkv", ".m4v", ".ts", ".m2ts"]);
+  const vArgsCheck = wantsVideo ? videoCodecArgs(resolvedEncoder, quality, ext, options.overrides) : [];
+  const isCopyVideo = vArgsCheck[0] === "-c:v" && vArgsCheck[1] === "copy";
+
+  if (
+    wantsVideo &&
+    segments.length > 40 &&
+    totalSourceEnd > 60 &&
+    !options.burnSubtitlesPath &&
+    batchSupportedExts.has(ext) &&
+    !isCopyVideo
+  ) {
+    return renderCutSegmentsBatched({
+      ...options,
+      segments,
+      ext,
+      wantsAudio,
+      targetFps,
+      targetSr,
+      targetCh,
+      fadeSec,
+      totalSourceEnd,
+      useSeparateAudio,
+      resolvedEncoder,
+      quality
+    });
+  }
+
   const audioInputIdx = useSeparateAudio ? 1 : 0;
   const filterLines: string[] = [];
 
@@ -151,18 +187,7 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
       );
     }
     if (wantsAudio) {
-      const fades: string[] = [];
-      const activeFade = Math.min(fadeSec, segDur * 0.25);
-      if (activeFade >= 0.002) {
-        if (i > 0 || seg.sourceStart > 0.02) {
-          fades.push(`afade=t=in:st=0:d=${activeFade.toFixed(4)}`);
-        }
-        if (i < segments.length - 1 || seg.sourceEnd < totalSourceEnd - 0.02) {
-          const outStart = Math.max(0, segDur - activeFade);
-          fades.push(`afade=t=out:st=${outStart.toFixed(4)}:d=${activeFade.toFixed(4)}`);
-        }
-      }
-      const fadeChain = fades.length > 0 ? `,${fades.join(",")}` : "";
+      const fadeChain = buildAudioFadeChain(i, segments.length, seg.sourceStart, seg.sourceEnd, segDur, fadeSec, totalSourceEnd);
       filterLines.push(
         `[${audioInputIdx}:a]atrim=start=${seg.sourceStart.toFixed(6)}:end=${seg.sourceEnd.toFixed(6)},asetpts=PTS-STARTPTS${fadeChain}[a${i}]`
       );
@@ -173,24 +198,7 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     .map((_, i) => `${wantsVideo ? `[v${i}]` : ""}${wantsAudio ? `[a${i}]` : ""}`)
     .join("");
   const mapArgs: string[] = [];
-
-  const videoPostFilters: string[] = [];
-  const res = parseResolutionPreset(options.overrides?.resolution);
-  if (res) {
-    videoPostFilters.push(
-      `scale=${res.width}:${res.height}:force_original_aspect_ratio=decrease`,
-      `pad=${res.width}:${res.height}:(ow-iw)/2:(oh-ih)/2`
-    );
-  } else {
-    videoPostFilters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
-  }
-  if (options.overrides?.fps) {
-    videoPostFilters.push(`fps=${options.overrides.fps}`);
-  }
-  videoPostFilters.push("setsar=1");
-  if (options.burnSubtitlesPath) {
-    videoPostFilters.push(`subtitles='${escapeFilterPath(options.burnSubtitlesPath)}'`);
-  }
+  const videoPostFilters = buildVideoPostFilters(options);
 
   if (wantsVideo) {
     if (wantsAudio) {
@@ -229,7 +237,6 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     inputs.push("-i", options.audioOverridePath);
   }
 
-  const quality = options.quality ?? "standard";
   const args = [
     "-y",
     "-v",
@@ -238,7 +245,7 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
     "-/filter_complex",
     filterScriptPath,
     ...mapArgs,
-    ...(wantsVideo ? videoCodecArgs(options.encoder ?? "libx264", quality, ext, options.overrides) : ["-vn"]),
+    ...(wantsVideo ? videoCodecArgs(resolvedEncoder, quality, ext, options.overrides) : ["-vn"]),
     ...(wantsAudio ? audioCodecArgs(ext, quality, targetSr, targetCh, options.overrides) : ["-an"]),
     ...containerMuxArgs(ext),
     options.outputPath
@@ -252,6 +259,218 @@ export async function renderCutSegments(options: CutRenderOptions): Promise<CutR
 
   const outputDurationSec = segments[segments.length - 1]?.outputEnd ?? 0;
   return { outputPath: options.outputPath, segments, outputDurationSec };
+}
+
+function buildAudioFadeChain(
+  index: number,
+  total: number,
+  segStart: number,
+  segEnd: number,
+  segDur: number,
+  fadeSec: number,
+  totalSourceEnd: number
+): string {
+  const fades: string[] = [];
+  const activeFade = Math.min(fadeSec, segDur * 0.25);
+  if (activeFade >= 0.002) {
+    if (index > 0 || segStart > 0.02) {
+      fades.push(`afade=t=in:st=0:d=${activeFade.toFixed(4)}`);
+    }
+    if (index < total - 1 || segEnd < totalSourceEnd - 0.02) {
+      const outStart = Math.max(0, segDur - activeFade);
+      fades.push(`afade=t=out:st=${outStart.toFixed(4)}:d=${activeFade.toFixed(4)}`);
+    }
+  }
+  return fades.length > 0 ? `,${fades.join(",")}` : "";
+}
+
+function buildVideoPostFilters(options: CutRenderOptions): string[] {
+  const videoPostFilters: string[] = [];
+  const res = parseResolutionPreset(options.overrides?.resolution);
+  if (res) {
+    videoPostFilters.push(
+      `scale=${res.width}:${res.height}:force_original_aspect_ratio=decrease`,
+      `pad=${res.width}:${res.height}:(ow-iw)/2:(oh-ih)/2`
+    );
+  } else {
+    videoPostFilters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+  }
+  if (options.overrides?.fps) {
+    videoPostFilters.push(`fps=${options.overrides.fps}`);
+  }
+  videoPostFilters.push("setsar=1");
+  if (options.burnSubtitlesPath) {
+    videoPostFilters.push(`subtitles='${escapeFilterPath(options.burnSubtitlesPath)}'`);
+  }
+  return videoPostFilters;
+}
+
+async function renderCutSegmentsBatched(
+  options: CutRenderOptions & {
+    segments: OutputSegment[];
+    ext: string;
+    wantsAudio: boolean;
+    targetFps: number;
+    targetSr: number;
+    targetCh: number;
+    fadeSec: number;
+    totalSourceEnd: number;
+    useSeparateAudio: boolean;
+    resolvedEncoder: string;
+    quality: QualityTier;
+  }
+): Promise<CutRenderResult> {
+  const batchDir = path.join(options.workDir, `cut-batch-${randomUUID().slice(0, 8)}`);
+  await fs.mkdir(batchDir, { recursive: true });
+  const batchExt = options.ext === ".mkv" ? ".mkv" : ".mp4";
+  const videoPostFilters = buildVideoPostFilters(options);
+  const gopSize = String(Math.max(12, Math.round(options.targetFps * 2)));
+
+  try {
+    const ptsOffset = await probeVideoStartTime(options.sourcePath, options.config.ffprobePath, options.signal);
+
+    // Build single continuous cut-audio WAV task if audio is needed
+    let audioWavPath: string | undefined;
+    let audioTask: Promise<unknown> = Promise.resolve();
+    if (options.wantsAudio) {
+      audioWavPath = path.join(batchDir, "cut-audio.wav");
+      const aLines: string[] = [];
+      for (let i = 0; i < options.segments.length; i += 1) {
+        const seg = options.segments[i]!;
+        const segDur = seg.sourceEnd - seg.sourceStart;
+        const fadeChain = buildAudioFadeChain(i, options.segments.length, seg.sourceStart, seg.sourceEnd, segDur, options.fadeSec, options.totalSourceEnd);
+        aLines.push(`[0:a]atrim=start=${seg.sourceStart.toFixed(6)}:end=${seg.sourceEnd.toFixed(6)},asetpts=PTS-STARTPTS${fadeChain}[a${i}]`);
+      }
+      const aConcat = `${options.segments.map((_, i) => `[a${i}]`).join("")}concat=n=${options.segments.length}:v=0:a=1[raw_a]`;
+      aLines.push(aConcat);
+      if (options.enhance) {
+        aLines.push(`[raw_a]${buildEnhanceChain(options.enhance)}[outa]`);
+      }
+      const aFilterPath = path.join(batchDir, "audio-filter.txt");
+      await fs.writeFile(aFilterPath, aLines.join(";\n"), "utf8");
+      const audioSrc = options.useSeparateAudio && options.audioOverridePath ? options.audioOverridePath : options.sourcePath;
+      audioTask = runBinary(
+        options.config.ffmpegPath,
+        [
+          "-y",
+          "-v",
+          "error",
+          "-i",
+          audioSrc,
+          "-vn",
+          "-/filter_complex",
+          aFilterPath,
+          "-map",
+          options.enhance ? "[outa]" : "[raw_a]",
+          "-acodec",
+          "pcm_s16le",
+          "-ar",
+          String(options.targetSr > 0 ? options.targetSr : 48000),
+          "-ac",
+          String(options.targetCh > 0 ? Math.min(2, options.targetCh) : 2),
+          audioWavPath
+        ],
+        { signal: options.signal }
+      );
+    }
+
+    const batchSize = 35;
+    const batches: OutputSegment[][] = [];
+    for (let i = 0; i < options.segments.length; i += batchSize) {
+      batches.push(options.segments.slice(i, i + batchSize));
+    }
+
+    const partPaths = new Array<string>(batches.length);
+    const vCodec = videoCodecArgs(options.resolvedEncoder, options.quality, batchExt, options.overrides);
+    let nextBatch = 0;
+    const workerCount = Math.min(3, batches.length);
+
+    const runVideoWorkers = async () => {
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const bi = nextBatch;
+            nextBatch += 1;
+            if (bi >= batches.length) {
+              return;
+            }
+            const slice = batches[bi]!;
+            const seekSec = Math.max(0, slice[0]!.sourceStart - 1.5);
+            const vLines = slice.map(
+              (seg, idx) =>
+                `[0:v]trim=start=${(seg.sourceStart + ptsOffset).toFixed(6)}:end=${(seg.sourceEnd + ptsOffset).toFixed(6)},setpts=PTS-STARTPTS[v${idx}]`
+            );
+            vLines.push(`${slice.map((_, idx) => `[v${idx}]`).join("")}concat=n=${slice.length}:v=1:a=0[raw_v]`);
+            vLines.push(`[raw_v]${videoPostFilters.join(",")}[outv]`);
+            const vFilterPath = path.join(batchDir, `vfilter-${bi}.txt`);
+            const partPath = path.join(batchDir, `vpart-${String(bi).padStart(4, "0")}${batchExt}`);
+            partPaths[bi] = partPath;
+            await fs.writeFile(vFilterPath, vLines.join(";\n"), "utf8");
+            await runBinary(
+              options.config.ffmpegPath,
+              [
+                "-y",
+                "-v",
+                "error",
+                "-copyts",
+                "-ss",
+                seekSec.toFixed(3),
+                "-i",
+                options.sourcePath,
+                "-an",
+                "-/filter_complex",
+                vFilterPath,
+                "-map",
+                "[outv]",
+                ...vCodec,
+                "-g",
+                gopSize,
+                partPath
+              ],
+              { signal: options.signal }
+            );
+          }
+        })
+      );
+    };
+
+    await Promise.all([audioTask, runVideoWorkers()]);
+
+    const listPath = path.join(batchDir, "vlist.txt");
+    await fs.writeFile(
+      listPath,
+      partPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n"),
+      "utf8"
+    );
+
+    const muxArgs: string[] = ["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", listPath];
+    if (audioWavPath) {
+      muxArgs.push("-i", audioWavPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", ...audioCodecArgs(options.ext, options.quality, options.targetSr, options.targetCh, options.overrides), "-shortest");
+    } else {
+      muxArgs.push("-map", "0:v:0", "-c:v", "copy", "-an");
+    }
+    muxArgs.push(...containerMuxArgs(options.ext), options.outputPath);
+    await runBinary(options.config.ffmpegPath, muxArgs, { signal: options.signal });
+
+    const outputDurationSec = options.segments[options.segments.length - 1]?.outputEnd ?? 0;
+    return { outputPath: options.outputPath, segments: options.segments, outputDurationSec };
+  } finally {
+    await fs.rm(batchDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function probeVideoStartTime(filePath: string, ffprobePath: string, signal?: AbortSignal): Promise<number> {
+  try {
+    const { stdout } = await runBinary(
+      ffprobePath,
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "csv=p=0", filePath],
+      { signal }
+    );
+    const val = Number.parseFloat(stdout.trim());
+    return Number.isFinite(val) && Math.abs(val) > 0.0005 ? val : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export async function joinClips(options: {
@@ -378,11 +597,12 @@ export async function joinClips(options: {
   await fs.writeFile(filterScriptPath, filterLines.join(";\n"), "utf8");
 
   const quality = options.quality ?? "standard";
+  const encoder = hasAnyVideo ? await detectVideoEncoder(options.config.ffmpegPath, options.signal) : "libx264";
   args.push(
     "-/filter_complex",
     filterScriptPath,
     ...mapArgs,
-    ...(hasAnyVideo ? videoCodecArgs("libx264", quality, ext, options.overrides) : ["-vn"]),
+    ...(hasAnyVideo ? videoCodecArgs(encoder, quality, ext, options.overrides) : ["-vn"]),
     ...(hasAnyAudio ? audioCodecArgs(ext, quality, targetSr, targetCh, options.overrides) : ["-an"]),
     ...containerMuxArgs(ext),
     options.outputPath

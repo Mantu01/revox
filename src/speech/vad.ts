@@ -104,6 +104,12 @@ export async function detectVoiceActivity(
   };
 }
 
+interface OrtSessionLike {
+  run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>>;
+}
+
+const sileroSessionCache = new Map<string, Promise<OrtSessionLike>>();
+
 async function trySileroOnnx(
   samples: Float32Array,
   sampleRate: number,
@@ -116,13 +122,16 @@ async function trySileroOnnx(
   try {
     const ortModule = (await import("onnxruntime-node" as string)) as {
       InferenceSession: {
-        create(path: string): Promise<{
-          run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>>;
-        }>;
+        create(path: string, opts?: Record<string, unknown>): Promise<OrtSessionLike>;
       };
       Tensor: new (type: string, data: Float32Array | BigInt64Array, dims: number[]) => unknown;
     };
-    const session = await ortModule.InferenceSession.create(modelPath);
+    let sessionPromise = sileroSessionCache.get(modelPath);
+    if (!sessionPromise) {
+      sessionPromise = ortModule.InferenceSession.create(modelPath, { executionProviders: ["cpu"] });
+      sileroSessionCache.set(modelPath, sessionPromise);
+    }
+    const session = await sessionPromise;
     const windowSize = 512;
     let state = new Float32Array(2 * 1 * 128);
     const srTensor = new ortModule.Tensor("int64", BigInt64Array.from([BigInt(16000)]), [1]);
@@ -147,6 +156,7 @@ async function trySileroOnnx(
     }
     return mapped;
   } catch {
+    sileroSessionCache.delete(modelPath);
     return undefined;
   }
 }

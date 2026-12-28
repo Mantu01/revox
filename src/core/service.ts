@@ -308,21 +308,30 @@ export class RevoxService {
         };
       }
 
-      let screenSamples: ScreenSample[] = [];
-      if (project.source.hasVideo && options.detectScreenMotion !== false) {
-        ctx.updateProgress(18, "detecting screen activity");
-        screenSamples = await detectScreenActivity(
-          project.working.cfrVideoPath ?? project.source.sourcePath,
-          this.config.ffmpegPath,
-          ctx.signal
-        );
-      }
+      ctx.updateProgress(20, "detecting voice activity and screen motion");
+      const screenSamplesPromise =
+        project.source.hasVideo && options.detectScreenMotion !== false
+          ? (async () => {
+              const cachedScreen = await this.store.readStepCache<ScreenSample[]>(projectId, "screen", {
+                sha256: project.source.sha256
+              });
+              if (cachedScreen) {
+                return cachedScreen;
+              }
+              const samples = await detectScreenActivity(
+                project.working.cfrVideoPath ?? project.source.sourcePath,
+                this.config.ffmpegPath,
+                ctx.signal
+              );
+              await this.store.writeStepCache(projectId, "screen", { sha256: project.source.sha256 }, samples);
+              return samples;
+            })()
+          : Promise.resolve([] as ScreenSample[]);
 
-      ctx.updateProgress(32, "detecting voice activity and silence");
       const silenceResult = await analyzeSilence(project.working.analysisWavPath, silenceCfg, {
         durationSec: project.source.durationSec,
         vadModelPath: this.config.vadModelPath,
-        screenSamples
+        screenSamplesPromise
       });
       await this.store.saveSpeechMap(projectId, silenceResult.speechMap);
 
@@ -518,17 +527,27 @@ export class RevoxService {
     };
 
     const transcript = await this.store.loadTranscript(projectId);
-    const screenSamples = project.source.hasVideo
-      ? await detectScreenActivity(
-          project.working.cfrVideoPath ?? project.source.sourcePath,
-          this.config.ffmpegPath
-        )
-      : [];
+    const screenSamplesPromise = project.source.hasVideo
+      ? (async () => {
+          const cachedScreen = await this.store.readStepCache<ScreenSample[]>(projectId, "screen", {
+            sha256: project.source.sha256
+          });
+          if (cachedScreen) {
+            return cachedScreen;
+          }
+          const samples = await detectScreenActivity(
+            project.working.cfrVideoPath ?? project.source.sourcePath,
+            this.config.ffmpegPath
+          );
+          await this.store.writeStepCache(projectId, "screen", { sha256: project.source.sha256 }, samples);
+          return samples;
+        })()
+      : Promise.resolve([] as ScreenSample[]);
 
     const result = await analyzeSilence(project.working.analysisWavPath, cfg, {
       durationSec: project.source.durationSec,
       vadModelPath: this.config.vadModelPath,
-      screenSamples,
+      screenSamplesPromise,
       words: transcript?.words
     });
     await this.store.saveSpeechMap(projectId, result.speechMap);
@@ -1266,9 +1285,10 @@ export class RevoxService {
             signal: ctx.signal
           });
           files[fmt] = converted.outputPath;
-        } else if (options.renderMode === "smart" && !audioOnly && !burnPath && !options.overrides && !audioOverridePath) {
+        } else if (options.renderMode === "smart" && !audioOnly && !burnPath && !options.overrides) {
           const smart = await smartRender({
             sourcePath: project.working.cfrVideoPath ?? project.source.sourcePath,
+            audioOverridePath,
             outputPath: outPath,
             protectedSourcePaths: [project.source.sourcePath],
             keptRanges,

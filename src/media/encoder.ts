@@ -9,8 +9,11 @@ import { AUDIO_EXPORT_FORMATS, VIDEO_EXPORT_FORMATS } from "../types/index.js";
 import { runBinary } from "../core/process.js";
 
 const HARDWARE_CANDIDATES = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"] as const;
+const HEVC_CANDIDATES = ["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"] as const;
 
 let cachedEncoder: string | undefined;
+let cachedHevcEncoder: string | undefined;
+let mfHardwareSupported = false;
 
 export async function detectVideoEncoder(ffmpegPath = "ffmpeg", signal?: AbortSignal): Promise<string> {
   if (cachedEncoder) {
@@ -22,15 +25,34 @@ export async function detectVideoEncoder(ffmpegPath = "ffmpeg", signal?: AbortSi
       if (!stdout.includes(candidate)) {
         continue;
       }
+      if (candidate === "h264_mf") {
+        if (await testEncoder(ffmpegPath, candidate, signal, ["-vf", "format=nv12", "-hw_encoding", "true", "-b:v", "8M"])) {
+          mfHardwareSupported = true;
+          cachedEncoder = candidate;
+          break;
+        }
+      }
       if (await testEncoder(ffmpegPath, candidate, signal)) {
         cachedEncoder = candidate;
-        return candidate;
+        break;
+      }
+    }
+    for (const hevcCand of HEVC_CANDIDATES) {
+      if (!stdout.includes(hevcCand)) {
+        continue;
+      }
+      const extra = hevcCand === "hevc_mf"
+        ? ["-vf", "format=nv12", "-hw_encoding", "true", "-b:v", "8M"]
+        : [];
+      if (await testEncoder(ffmpegPath, hevcCand, signal, extra)) {
+        cachedHevcEncoder = hevcCand;
+        break;
       }
     }
   } catch {
   }
-  cachedEncoder = "libx264";
-  return "libx264";
+  cachedEncoder = cachedEncoder ?? "libx264";
+  return cachedEncoder;
 }
 
 export function normalizeExtension(formatOrPath: string): string {
@@ -102,7 +124,7 @@ export function videoCodecArgs(
   }
   if (chosen === "libx265") {
     const crf = quality === "lossless" ? "12" : quality === "high" ? "18" : quality === "standard" ? "22" : "27";
-    const preset = quality === "high" || quality === "lossless" ? "slow" : quality === "standard" ? "medium" : "fast";
+    const preset = quality === "lossless" ? "medium" : quality === "high" || quality === "standard" ? "fast" : "veryfast";
     return [
       "-c:v",
       "libx265",
@@ -118,7 +140,7 @@ export function videoCodecArgs(
   }
   if (chosen === "libx264") {
     const crf = quality === "lossless" ? "0" : quality === "high" ? "16" : quality === "standard" ? "19" : "24";
-    const preset = quality === "lossless" ? "veryslow" : quality === "high" ? "slow" : quality === "standard" ? "medium" : "veryfast";
+    const preset = quality === "lossless" ? "veryslow" : quality === "high" || quality === "standard" ? "fast" : "veryfast";
     return [
       "-c:v",
       "libx264",
@@ -131,11 +153,54 @@ export function videoCodecArgs(
       "yuv420p"
     ];
   }
-  if (chosen === "h264_nvenc") {
-    const cq = quality === "standard" ? "19" : "24";
-    return ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", cq, ...(overrides.videoBitrate ? ["-b:v", overrides.videoBitrate] : ["-b:v", "0"]), "-pix_fmt", "yuv420p"];
+  if (chosen === "h264_nvenc" || chosen === "hevc_nvenc") {
+    const cq = quality === "high" ? "16" : quality === "standard" ? "19" : "24";
+    return [
+      "-c:v",
+      chosen,
+      "-preset",
+      quality === "draft" ? "p3" : "p5",
+      "-rc",
+      "vbr",
+      "-cq",
+      cq,
+      ...(overrides.videoBitrate ? ["-b:v", overrides.videoBitrate] : ["-b:v", "0"]),
+      ...(chosen === "hevc_nvenc" ? ["-tag:v", "hvc1"] : []),
+      "-pix_fmt",
+      "yuv420p"
+    ];
   }
-  const bitrate = overrides.videoBitrate ?? (quality === "standard" ? "10M" : "5M");
+  if (chosen === "h264_amf" || chosen === "hevc_amf") {
+    const qp = quality === "high" ? "17" : quality === "standard" ? "20" : "25";
+    return [
+      "-c:v",
+      chosen,
+      ...(overrides.videoBitrate
+        ? ["-b:v", overrides.videoBitrate]
+        : ["-rc", "cqp", "-qp_i", qp, "-qp_p", qp]),
+      ...(chosen === "hevc_amf" ? ["-tag:v", "hvc1"] : []),
+      "-pix_fmt",
+      "yuv420p"
+    ];
+  }
+  if (chosen === "h264_mf" || chosen === "hevc_mf") {
+    const useHw = mfHardwareSupported || chosen === "hevc_mf";
+    const mfQuality = quality === "high" ? "88" : quality === "standard" ? "80" : "65";
+    return [
+      "-c:v",
+      chosen,
+      ...(useHw ? ["-hw_encoding", "true"] : []),
+      ...(overrides.videoBitrate
+        ? ["-b:v", overrides.videoBitrate]
+        : useHw
+          ? ["-rate_control", "quality", "-quality", mfQuality]
+          : ["-b:v", quality === "high" ? "16M" : quality === "standard" ? "10M" : "5M"]),
+      ...(chosen === "hevc_mf" ? ["-tag:v", "hvc1"] : []),
+      "-pix_fmt",
+      useHw ? "nv12" : "yuv420p"
+    ];
+  }
+  const bitrate = overrides.videoBitrate ?? (quality === "high" ? "16M" : quality === "standard" ? "10M" : "5M");
   return ["-c:v", chosen, "-b:v", bitrate, "-pix_fmt", "yuv420p"];
 }
 
@@ -270,7 +335,7 @@ function resolveVideoCodec(
     return "prores_ks";
   }
   if (requested === "hevc") {
-    return "libx265";
+    return quality === "lossless" ? "libx265" : (cachedHevcEncoder ?? "libx265");
   }
   if (requested === "vp9") {
     return "libvpx-vp9";
@@ -279,9 +344,9 @@ function resolveVideoCodec(
     return "libsvtav1";
   }
   if (requested === "h264") {
-    return quality === "high" || quality === "lossless" ? "libx264" : hardwareEncoder;
+    return quality === "lossless" ? "libx264" : hardwareEncoder;
   }
-  if (ext === ".avi" || ext === ".flv" || ext === ".3gp" || quality === "high" || quality === "lossless") {
+  if (ext === ".avi" || ext === ".flv" || ext === ".3gp" || quality === "lossless") {
     return "libx264";
   }
   return hardwareEncoder;
@@ -331,7 +396,12 @@ function resolveAudioCodec(ext: string, quality: QualityTier, requested?: AudioC
   }
 }
 
-async function testEncoder(ffmpegPath: string, encoder: string, signal?: AbortSignal): Promise<boolean> {
+async function testEncoder(
+  ffmpegPath: string,
+  encoder: string,
+  signal?: AbortSignal,
+  extraArgs: string[] = []
+): Promise<boolean> {
   try {
     await runBinary(
       ffmpegPath,
@@ -346,6 +416,7 @@ async function testEncoder(ffmpegPath: string, encoder: string, signal?: AbortSi
         "2",
         "-c:v",
         encoder,
+        ...extraArgs,
         "-f",
         "null",
         "-"

@@ -6,6 +6,8 @@ import path from "node:path";
 import type { RevoxService } from "../core/service.js";
 import type { DecisionOperationInput } from "../decisions/engine.js";
 import { resolveEffectiveRemovals } from "../decisions/engine.js";
+import { runBinary } from "../core/process.js";
+import { videoCodecArgs } from "../media/encoder.js";
 import { renderReviewHtml } from "./review-ui.js";
 
 export interface ReviewServerHandle {
@@ -15,13 +17,43 @@ export interface ReviewServerHandle {
 }
 
 let activeHandle: ReviewServerHandle | undefined;
+const BROWSER_PLAYABLE_VIDEO_EXTS = new Set([".mp4", ".webm", ".m4v"]);
+
+async function ensureReviewMediaReady(service: RevoxService, projectId: string): Promise<void> {
+  const project = await service.store.loadProject(projectId);
+  if (!project.source.hasVideo || project.working.proxyVideoPath) {
+    return;
+  }
+  const srcPath = project.working.cfrVideoPath ?? project.source.sourcePath;
+  if (BROWSER_PLAYABLE_VIDEO_EXTS.has(path.extname(srcPath).toLowerCase())) {
+    return;
+  }
+  const proxyVideoPath = path.join(service.store.workingDir(projectId), "proxy.mp4");
+  await runBinary(service.config.ffmpegPath, [
+    "-y",
+    "-v",
+    "error",
+    "-i",
+    srcPath,
+    "-vf",
+    "scale='min(640,iw)':-2",
+    ...videoCodecArgs(project.hardwareEncoder ?? "libx264", "draft", ".mp4"),
+    ...(project.source.hasAudio ? ["-c:a", "aac", "-b:a", "96k"] : ["-an"]),
+    "-movflags",
+    "+faststart",
+    proxyVideoPath
+  ]);
+  project.working.proxyVideoPath = proxyVideoPath;
+  project.updatedAt = new Date().toISOString();
+  await service.store.saveProject(project);
+}
 
 export async function startReviewServer(
   service: RevoxService,
   projectId: string,
   requestedPort = 0
 ): Promise<ReviewServerHandle> {
-  await service.store.loadProject(projectId);
+  await ensureReviewMediaReady(service, projectId);
   if (activeHandle && (requestedPort === 0 || activeHandle.port === requestedPort)) {
     return {
       ...activeHandle,
@@ -46,7 +78,10 @@ export async function startReviewServer(
       if (pathname.startsWith("/media/")) {
         const targetId = decodeURIComponent(pathname.slice("/media/".length));
         const project = await service.store.loadProject(targetId);
-        const filePath = project.working.proxyVideoPath ?? project.working.audioWavPath ?? project.source.sourcePath;
+        const filePath =
+          project.working.proxyVideoPath ??
+          (project.source.hasVideo ? (project.working.cfrVideoPath ?? project.source.sourcePath) : project.working.audioWavPath) ??
+          project.source.sourcePath;
         await serveRangeFile(req, res, filePath);
         return;
       }

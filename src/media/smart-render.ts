@@ -55,6 +55,10 @@ export async function smartRender(options: {
   }
 
   try {
+    const srcFacts = await probeMedia(options.sourcePath, options.config.ffprobePath, options.signal);
+    if (srcFacts.videoCodec && srcFacts.videoCodec !== "h264") {
+      throw new Error(`Smart render stream-copy requires H.264 source, got ${srcFacts.videoCodec}`);
+    }
     const [keyframes, timescale] = await Promise.all([
       probeKeyframes(options.sourcePath, options.config.ffprobePath, options.signal),
       probeVideoTimescale(options.sourcePath, options.config.ffprobePath, options.signal)
@@ -74,66 +78,79 @@ export async function smartRender(options: {
 
     const tempDir = path.join(options.workDir, `smart-${Date.now()}`);
     await fs.mkdir(tempDir, { recursive: true });
-    const piecePaths: string[] = [];
     const frameDur = 1 / Math.max(1, options.fps);
+    const activePieces = pieces
+      .map((piece, idx) => ({ piece, idx }))
+      .filter(({ piece }) => piece.end - piece.start >= frameDur * 0.5);
+    const piecePaths = new Array<string>(activePieces.length);
+    const gopFrames = String(Math.round(options.fps * 2));
+    const edgeCodecArgs = videoCodecArgs("libx264", options.quality ?? "standard", ".mp4");
 
     try {
-      for (let i = 0; i < pieces.length; i += 1) {
-        const piece = pieces[i];
-        if (!piece || piece.end - piece.start < frameDur * 0.5) {
-          continue;
-        }
-        const exactFrames = Math.max(1, Math.round((piece.end - piece.start) * options.fps));
-        const piecePath = path.join(tempDir, `piece-${String(i).padStart(4, "0")}.mp4`);
-        if (piece.kind === "copy") {
-          const copySeek = Math.max(0, piece.start - 0.001);
-          await runBinary(
-            options.config.ffmpegPath,
-            [
-              "-y",
-              "-v",
-              "error",
-              "-ss",
-              copySeek.toFixed(6),
-              "-i",
-              options.sourcePath,
-              "-an",
-              "-frames:v",
-              String(exactFrames),
-              "-c:v",
-              "copy",
-              "-avoid_negative_ts",
-              "make_zero",
-              piecePath
-            ],
-            { signal: options.signal }
-          );
-        } else {
-          await runBinary(
-            options.config.ffmpegPath,
-            [
-              "-y",
-              "-v",
-              "error",
-              "-ss",
-              piece.start.toFixed(6),
-              "-i",
-              options.sourcePath,
-              "-an",
-              "-frames:v",
-              String(exactFrames),
-              ...videoCodecArgs(options.encoder ?? "libx264", options.quality ?? "standard", ".mp4"),
-              "-video_track_timescale",
-              String(timescale),
-              "-g",
-              String(Math.round(options.fps * 2)),
-              piecePath
-            ],
-            { signal: options.signal }
-          );
-        }
-        piecePaths.push(piecePath);
-      }
+      let nextIdx = 0;
+      const workerCount = Math.min(4, activePieces.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const pos = nextIdx;
+            nextIdx += 1;
+            if (pos >= activePieces.length) {
+              return;
+            }
+            const { piece, idx } = activePieces[pos]!;
+            const exactFrames = Math.max(1, Math.round((piece.end - piece.start) * options.fps));
+            const piecePath = path.join(tempDir, `piece-${String(idx).padStart(4, "0")}.mp4`);
+            piecePaths[pos] = piecePath;
+            if (piece.kind === "copy") {
+              const copySeek = Math.max(0, piece.start - 0.001);
+              await runBinary(
+                options.config.ffmpegPath,
+                [
+                  "-y",
+                  "-v",
+                  "error",
+                  "-ss",
+                  copySeek.toFixed(6),
+                  "-i",
+                  options.sourcePath,
+                  "-an",
+                  "-frames:v",
+                  String(exactFrames),
+                  "-c:v",
+                  "copy",
+                  "-avoid_negative_ts",
+                  "make_zero",
+                  piecePath
+                ],
+                { signal: options.signal }
+              );
+            } else {
+              await runBinary(
+                options.config.ffmpegPath,
+                [
+                  "-y",
+                  "-v",
+                  "error",
+                  "-ss",
+                  piece.start.toFixed(6),
+                  "-i",
+                  options.sourcePath,
+                  "-an",
+                  "-frames:v",
+                  String(exactFrames),
+                  ...edgeCodecArgs,
+                  "-video_track_timescale",
+                  String(timescale),
+                  "-g",
+                  gopFrames,
+                  piecePath
+                ],
+                { signal: options.signal }
+              );
+            }
+          }
+        })
+      );
 
       const concatListPath = path.join(tempDir, "list.txt");
       await fs.writeFile(

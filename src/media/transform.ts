@@ -14,6 +14,7 @@ import { buildEnhanceChain, escapeFilterPath } from "./cut-join.js";
 import {
   audioCodecArgs,
   containerMuxArgs,
+  detectVideoEncoder,
   isAudioOnlyExtension,
   parseResolutionPreset,
   videoCodecArgs
@@ -139,8 +140,13 @@ export async function convertMedia(options: ConvertMediaOptions): Promise<{
     args.push(ext === ".gif" ? "-filter_complex" : "-vf", vFilters.join(","));
   }
 
+  let encoder = "libx264";
+  if (wantsVideo) {
+    const detected = await detectVideoEncoder(options.config.ffmpegPath, options.signal);
+    encoder = options.encoder ?? detected;
+  }
   args.push(
-    ...(wantsVideo ? videoCodecArgs(options.encoder ?? "libx264", quality, ext, options.overrides) : ["-vn"]),
+    ...(wantsVideo ? videoCodecArgs(encoder, quality, ext, options.overrides) : ["-vn"]),
     ...(wantsAudio ? audioCodecArgs(ext, quality, srcFacts.sampleRate, srcFacts.channels, options.overrides) : ["-an"]),
     ...containerMuxArgs(ext),
     options.outputPath
@@ -251,8 +257,10 @@ export async function editVideo(options: VideoEditOptions): Promise<{
     if (wantsAudio && aFilters.length > 0) {
       args.push("-af", aFilters.join(","));
     }
+    const detected = await detectVideoEncoder(options.config.ffmpegPath, options.signal);
+    const encoder = options.encoder ?? detected;
     args.push(
-      ...videoCodecArgs(options.encoder ?? "libx264", quality, ext, options.overrides),
+      ...videoCodecArgs(encoder, quality, ext, options.overrides),
       ...(wantsAudio ? audioCodecArgs(ext, quality, srcFacts.sampleRate, srcFacts.channels, options.overrides) : ["-an"]),
       ...containerMuxArgs(ext),
       options.outputPath

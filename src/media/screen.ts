@@ -10,7 +10,7 @@ export async function detectScreenActivity(
   videoPath: string,
   ffmpegPath = "ffmpeg",
   signal?: AbortSignal,
-  sampleFps = 4
+  sampleFps = 2
 ): Promise<ScreenSample[]> {
   const { stderr } = await runBinary(
     ffmpegPath,

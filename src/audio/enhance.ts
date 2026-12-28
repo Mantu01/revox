@@ -97,53 +97,144 @@ export async function enhanceAudio(options: {
     preChain.push("acompressor=threshold=-20dB:ratio=2.5:attack=15:release=150:makeup=2dB");
   }
 
-  const before = await measureLoudness(measureTarget, options.config.ffmpegPath, {
+  const beforePromise = measureLoudness(measureTarget, options.config.ffmpegPath, {
     targetLufs: options.settings.targetLufs,
     truePeakDb: options.settings.truePeakDb,
     lra: options.settings.lra,
     signal: options.signal
   });
 
-  const loudnormPass1 = [
-    ...preChain,
-    `loudnorm=I=${options.settings.targetLufs}:TP=${options.settings.truePeakDb}:LRA=${options.settings.lra}:print_format=json`
-  ].join(",");
+  const targetSr = await readWavSampleRate(measureTarget);
+  const loudnormBase = `loudnorm=I=${options.settings.targetLufs}:TP=${options.settings.truePeakDb}:LRA=${options.settings.lra}`;
+  const preWavPath = `${options.outputPath}.pre-${Date.now()}.wav`;
 
-  const pass1 = await runBinary(
-    options.config.ffmpegPath,
-    ["-hide_banner", "-i", measureTarget, "-vn", "-af", loudnormPass1, "-f", "null", "-"],
-    { signal: options.signal }
-  );
+  try {
+    let before: LoudnessMetrics;
+    let pass1Stats: Record<string, string> | undefined;
+    let pass2Input = measureTarget;
 
-  let measuredFilter = `loudnorm=I=${options.settings.targetLufs}:TP=${options.settings.truePeakDb}:LRA=${options.settings.lra}`;
-  const jsonMatch = /\{[\s\S]*"input_i"[\s\S]*\}/.exec(pass1.stderr);
-  if (jsonMatch) {
-    try {
-      const m = JSON.parse(jsonMatch[0]) as Record<string, string>;
-      if (Number.isFinite(Number(m.input_i)) && Number.isFinite(Number(m.input_tp))) {
-        measuredFilter =
-          `loudnorm=I=${options.settings.targetLufs}:TP=${options.settings.truePeakDb}:LRA=${options.settings.lra}` +
-          `:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true`;
-      }
-    } catch {
+    if (preChain.length > 0) {
+      const preFilter = `[0:a]${preChain.join(",")},asplit=2[pre][meas];[meas]${loudnormBase}:print_format=json[mnull]`;
+      const [measuredBefore, pass1] = await Promise.all([
+        beforePromise,
+        runBinary(
+          options.config.ffmpegPath,
+          [
+            "-y",
+            "-hide_banner",
+            "-i",
+            measureTarget,
+            "-vn",
+            "-filter_complex",
+            preFilter,
+            "-map",
+            "[pre]",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            String(targetSr),
+            preWavPath,
+            "-map",
+            "[mnull]",
+            "-f",
+            "null",
+            "-"
+          ],
+          { signal: options.signal }
+        )
+      ]);
+      before = measuredBefore;
+      pass1Stats = extractLoudnormJson(pass1.stderr);
+      pass2Input = preWavPath;
+    } else {
+      before = await beforePromise;
+      pass1Stats = {
+        input_i: String(before.integratedLufs),
+        input_tp: String(before.truePeakDb),
+        input_lra: String(before.lra),
+        input_thresh: String(before.thresholdDb),
+        target_offset: String(before.offsetDb)
+      };
     }
+
+    let measuredFilter = `${loudnormBase}:print_format=json`;
+    if (pass1Stats && Number.isFinite(Number(pass1Stats.input_i)) && Number.isFinite(Number(pass1Stats.input_tp))) {
+      measuredFilter =
+        `${loudnormBase}` +
+        `:measured_I=${pass1Stats.input_i}:measured_TP=${pass1Stats.input_tp}:measured_LRA=${pass1Stats.input_lra}:measured_thresh=${pass1Stats.input_thresh}:offset=${pass1Stats.target_offset}:linear=true:print_format=json`;
+    }
+
+    const pass2 = await runBinary(
+      options.config.ffmpegPath,
+      [
+        "-y",
+        "-hide_banner",
+        "-i",
+        pass2Input,
+        "-vn",
+        "-af",
+        `${measuredFilter},aresample=${targetSr}`,
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        String(targetSr),
+        options.outputPath
+      ],
+      { signal: options.signal }
+    );
+
+    const outStats = extractLoudnormJson(pass2.stderr);
+    const after: LoudnessMetrics = outStats && Number.isFinite(Number(outStats.output_i))
+      ? {
+          integratedLufs: toFinite(outStats.output_i, -14),
+          truePeakDb: toFinite(outStats.output_tp, -1),
+          lra: toFinite(outStats.output_lra, 6),
+          thresholdDb: toFinite(outStats.output_thresh, -24),
+          offsetDb: toFinite(outStats.target_offset, 0)
+        }
+      : await measureLoudness(options.outputPath, options.config.ffmpegPath, {
+          targetLufs: options.settings.targetLufs,
+          truePeakDb: options.settings.truePeakDb,
+          lra: options.settings.lra,
+          signal: options.signal
+        });
+
+    return { outputPath: options.outputPath, originalPreviewPath, before, after };
+  } finally {
+    await fs.rm(preWavPath, { force: true }).catch(() => undefined);
   }
+}
 
-  const finalChain = [...preChain, measuredFilter].join(",");
-  await runBinary(
-    options.config.ffmpegPath,
-    ["-y", "-v", "error", "-i", measureTarget, "-vn", "-af", finalChain, "-acodec", "pcm_s16le", options.outputPath],
-    { signal: options.signal }
-  );
+function extractLoudnormJson(stderr: string): Record<string, string> | undefined {
+  const jsonMatch = /\{[\s\S]*"input_i"[\s\S]*\}/.exec(stderr);
+  if (!jsonMatch) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(jsonMatch[0]) as Record<string, string>;
+  } catch {
+    return undefined;
+  }
+}
 
-  const after = await measureLoudness(options.outputPath, options.config.ffmpegPath, {
-    targetLufs: options.settings.targetLufs,
-    truePeakDb: options.settings.truePeakDb,
-    lra: options.settings.lra,
-    signal: options.signal
-  });
-
-  return { outputPath: options.outputPath, originalPreviewPath, before, after };
+async function readWavSampleRate(filePath: string): Promise<number> {
+  try {
+    const handle = await fs.open(filePath, "r");
+    try {
+      const header = Buffer.alloc(44);
+      const { bytesRead } = await handle.read(header, 0, 44, 0);
+      if (bytesRead >= 28 && header.toString("ascii", 0, 4) === "RIFF" && header.toString("ascii", 8, 12) === "WAVE") {
+        const sr = header.readUInt32LE(24);
+        if (sr >= 8000 && sr <= 192000) {
+          return sr;
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+  }
+  return 48000;
 }
 
 function toFinite(raw: string | undefined, fallback: number): number {

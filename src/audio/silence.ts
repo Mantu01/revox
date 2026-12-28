@@ -31,16 +31,20 @@ export async function analyzeSilence(
     durationSec: number;
     vadModelPath?: string;
     screenSamples?: ScreenSample[];
+    screenSamplesPromise?: Promise<ScreenSample[]>;
     words?: WordToken[];
   }
 ): Promise<SilenceAnalysisResult> {
   const wav = await readWavFile(analysisWavPath);
-  const vad = await detectVoiceActivity(wav.samples, wav.sampleRate, {
-    noiseFloorPercentile: config.noiseFloorPercentile,
-    speechDbMargin: config.speechDbMargin,
-    hangoverSec: Math.max(0.12, config.padAfterSec),
-    vadModelPath: options.vadModelPath
-  });
+  const [vad, screenSamples] = await Promise.all([
+    detectVoiceActivity(wav.samples, wav.sampleRate, {
+      noiseFloorPercentile: config.noiseFloorPercentile,
+      speechDbMargin: config.speechDbMargin,
+      hangoverSec: Math.max(0.12, config.padAfterSec),
+      vadModelPath: options.vadModelPath
+    }),
+    options.screenSamplesPromise ?? Promise.resolve(options.screenSamples)
+  ]);
 
   const rawRegions: SpeechRegion[] = [];
   if (vad.frames.length > 0) {
@@ -86,8 +90,8 @@ export async function analyzeSilence(
     }
     pausesFound += 1;
 
-    if (options.screenSamples && options.screenSamples.length > 0) {
-      const screen = measureRangeScreenActivity(options.screenSamples, region);
+    if (screenSamples && screenSamples.length > 0) {
+      const screen = measureRangeScreenActivity(screenSamples, region);
       region.screenActive = screen.active;
       region.screenScore = screen.maxScore;
       if (screen.active) {
